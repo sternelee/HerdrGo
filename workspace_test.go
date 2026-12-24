@@ -21,8 +21,11 @@ func TestTabs(t *testing.T) {
 	if !app.Exists("id:tab-title-1") {
 		t.Fatal("the new tab did not appear")
 	}
-	// Switch back to the first tab by its title row.
+	// Switch back to the first tab, then to the second again: the close
+	// button shows on the active tab.
 	app.Press("id:tab-0")
+	app.Settle()
+	app.Press("id:tab-1")
 	app.Settle()
 	app.Press("id:tab-close-1")
 	app.Settle()
@@ -102,3 +105,80 @@ func TestShortcutOpensPalette(t *testing.T) {
 }
 
 var _ = nsgotest.Start
+
+// Text size: the settings sheet's +/- buttons and the mod+= shortcut.
+func TestTextSize(t *testing.T) {
+	app := startDemo(t)
+	app.Press("id:theme-button")
+	app.Settle()
+	if v := app.Find("id:scale-value").Text; v != "100%" {
+		t.Fatalf("scale starts at %q", v)
+	}
+	app.Press("id:scale-up")
+	app.Settle()
+	if v := app.Find("id:scale-value").Text; v != "110%" {
+		t.Fatalf("scale after + = %q", v)
+	}
+	app.Press("id:scale-down")
+	app.Press("id:scale-down")
+	app.Settle()
+	if v := app.Find("id:scale-value").Text; v != "90%" {
+		t.Fatalf("scale after 2- = %q", v)
+	}
+	app.Press("id:scale-reset")
+	app.Settle()
+	if v := app.Find("id:scale-value").Text; v != "100%" {
+		t.Fatalf("scale after reset = %q", v)
+	}
+}
+
+// Renaming a tab: mod+shift+r opens the sheet, saving renames the tab.
+func TestRenameTab(t *testing.T) {
+	app := startDemo(t)
+	app.Key("mod+shift+r")
+	app.Settle()
+	if !app.Exists("id:rename-sheet") {
+		t.Fatal("the rename sheet did not open")
+	}
+	app.Type("id:rename-input", "infra")
+	app.Press("id:rename-save")
+	app.Settle()
+	if v := app.Find("id:tab-title-0").Text; v != "infra" {
+		t.Fatalf("tab title = %q, want infra", v)
+	}
+}
+
+// Ctrl+Tab cycles tabs.
+func TestCycleTabs(t *testing.T) {
+	app := startDemo(t)
+	app.Press("id:new-tab")
+	app.Settle()
+	if !app.Exists("id:tab-close-1") {
+		t.Fatal("second tab not active")
+	}
+	app.Key("ctrl+tab")
+	app.Settle()
+	if !app.Exists("id:tab-close-0") {
+		t.Fatal("ctrl+tab did not wrap to tab 0")
+	}
+}
+
+// Alt+arrow moves focus between split panes.
+func TestFocusPaneDirection(t *testing.T) {
+	app := startDemo(t)
+	app.Press("id:split-right")
+	app.Settle()
+	// After split-right focus is on t2; alt+left focuses t1, whose chat
+	// button (only shown focused) appears.
+	app.Key("alt+left")
+	app.Settle()
+	if !app.Exists("id:pane-t1") {
+		t.Fatal("t1 pane missing")
+	}
+	// t1 is chat mode, so its pane header shows the focused controls.
+	app.Key("alt+right")
+	app.Settle()
+	if !app.Exists("id:grid") {
+		t.Fatal("alt+right should focus the grid pane t2")
+	}
+}

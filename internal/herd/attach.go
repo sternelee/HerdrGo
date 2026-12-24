@@ -33,7 +33,16 @@ type attachState struct {
 	// Throttle: repaints go out at most every gridFrame.
 	lastBump   time.Time
 	timerArmed bool
+
+	// Activity: printing while output arrives within the last printingFor.
+	lastData      time.Time
+	printing      bool
+	activityArmed bool
 }
+
+// printingFor is how long after its last output a program still counts as
+// printing (gorex's activeFor).
+const printingFor = 1500 * time.Millisecond
 
 const gridFrame = 16 * time.Millisecond
 
@@ -146,15 +155,15 @@ func (s *Store) GridTitle(address string) string {
 	return att.screen.Title
 }
 
-// GridSize tells an attach the box it is drawn in, in points; it turns
-// that into cols and rows for the core. Called from a view's OnLayout on
-// the engine goroutine.
-func (s *Store) GridSize(address string, width, height float32) {
-	if width <= 0 || height <= 0 {
+// GridSize tells an attach the box it is drawn in, in points and the
+// cell metrics to divide it by; it turns that into cols and rows for the
+// core. Called from a view's OnLayout on the engine goroutine.
+func (s *Store) GridSize(address string, width, height, cellW, cellH float32) {
+	if width <= 0 || height <= 0 || cellW <= 0 || cellH <= 0 {
 		return
 	}
-	cols := int(width / 7.8)
-	rows := int(height / 17.0)
+	cols := int(width / cellW)
+	rows := int(height / cellH)
 	if cols < 20 {
 		cols = 20
 	}
@@ -471,7 +480,75 @@ func (s *Store) drainAttach(att *attachState) {
 	if reply := att.screen.TakeReplies(); len(reply) > 0 && stream != nil && ch != 0 {
 		stream.Write(ch, reply)
 	}
+	s.noteActivity(att)
 	s.bumpGrid(att)
+}
+
+// noteActivity marks a program printing and schedules the moment it goes
+// quiet. Engine goroutine.
+func (s *Store) noteActivity(att *attachState) {
+	att.mu.Lock()
+	att.lastData = time.Now()
+	started := !att.printing
+	att.printing = true
+	arm := !att.activityArmed
+	if arm {
+		att.activityArmed = true
+	}
+	att.mu.Unlock()
+	if started {
+		// The rows are about to repaint anyway; bump for the activity dot.
+	}
+	if arm {
+		s.cx.AfterFunc(printingFor+50*time.Millisecond, func() {
+			s.post(func() {
+				att.mu.Lock()
+				quiet := time.Since(att.lastData) >= printingFor
+				if quiet {
+					att.printing = false
+					att.activityArmed = false
+				}
+				att.mu.Unlock()
+				if quiet {
+					s.GridRev.Update(func(n int) int { return n + 1 })
+				} else {
+					// More output came meanwhile: one more wait.
+					s.noteActivityRearm(att)
+				}
+			})
+		})
+	}
+}
+
+// noteActivityRearm waits one more window before declaring quiet.
+func (s *Store) noteActivityRearm(att *attachState) {
+	s.cx.AfterFunc(printingFor+50*time.Millisecond, func() {
+		s.post(func() {
+			att.mu.Lock()
+			quiet := time.Since(att.lastData) >= printingFor
+			if quiet {
+				att.printing = false
+				att.activityArmed = false
+			}
+			att.mu.Unlock()
+			if quiet {
+				s.GridRev.Update(func(n int) int { return n + 1 })
+			} else {
+				s.noteActivityRearm(att)
+			}
+		})
+	})
+}
+
+// Printing reports whether an attached program is still writing output.
+func (s *Store) Printing(address string) bool {
+	att := s.atts[address]
+	if att == nil {
+		return false
+	}
+	att.mu.Lock()
+	defer att.mu.Unlock()
+	return att.printing
 }
 
 // demoScreenFor paints a plausible shell onto a demo terminal, one per

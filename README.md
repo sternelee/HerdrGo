@@ -11,14 +11,19 @@ machines, agents and conversations — to the phone in your pocket.
   status dot: blocked in red, working in amber, done in green.
 - **Workspaces** — agents grouped by the folder they run in, the blocked
   ones counted.
-- **Tabs and split panes** — a tab strip over a tree of splits: split right
-  or down, drag the dividers (double-click halves), zoom a pane, close it,
-  or flip any pane between the terminal grid and the agent transcript. Every
-  pane attaches its terminal live, so a split shows both screens at once.
-- **Command palette** — ⌘⇧P / Ctrl+Shift+P (or the Commands button): every
-  action, agent, tab and terminal theme, fuzzy-matched; ⌘T, ⌘D, ⌘W, ⌘N, ⌘B…
-  bound as shortcuts (Ctrl+Shift on Windows/Linux where Control belongs to
-  the terminal).
+- **Tabs and split panes** — after gorex: a rounded pill track of tabs with
+  each tab's program tiles in their own colours, its name and folder, a green
+  dot while a pane prints, an amber dot when an agent needs you; double-click
+  a tab to rename it. Split right or down, drag the dividers (double-click
+  halves), zoom a pane, close it, or flip any pane between the terminal grid
+  and the agent transcript. Panes are rounded cards with a program header
+  that drops the name and title as the pane narrows; every pane attaches its
+  terminal live, so a split shows both screens at once.
+- **Command palette** — ⌘⇧P / ⌘P / Ctrl+Shift+P (or the Commands button):
+  every action, agent, tab and terminal theme, fuzzy-matched; ⌘T, ⌘D, ⌘W,
+  ⌘N, ⌘B, ⌘K clear, ⌘+ / ⌘− / ⌘0 text size, ⌘1…9 and Ctrl+Tab tabs, ⌥arrows
+  move between panes, ⇧⌘R rename — bound as shortcuts (Ctrl+Shift on
+  Windows/Linux where Control belongs to the terminal).
 - **Terminal** — the real thing: a framed attach to herdr-core and an
   xterm-style emulator (cursor styles, scroll regions, SGR 16/256/truecolour
   in semicolon and colon forms, alternate screen, DEC line drawing,

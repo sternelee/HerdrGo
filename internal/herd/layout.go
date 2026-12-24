@@ -447,6 +447,124 @@ func (l *Layout) FocusedPane() (*Tab, *Pane) {
 	return t, p
 }
 
+// MoveTab moves tab i by delta (-1 left, +1 right), keeping the active tab
+// active.
+func (l *Layout) MoveTab(i, delta int) {
+	j := i + delta
+	if i < 0 || i >= len(l.Tabs) || j < 0 || j >= len(l.Tabs) {
+		return
+	}
+	active := l.ActiveTab()
+	l.Tabs[i], l.Tabs[j] = l.Tabs[j], l.Tabs[i]
+	for idx, t := range l.Tabs {
+		if t == active {
+			l.Active = idx
+			break
+		}
+	}
+	l.bump()
+}
+
+// rect is a pane's normalized box in its tab (0..1 on both axes).
+type rect struct{ x, y, w, h float32 }
+
+func (r rect) cx() float32 { return r.x + r.w/2 }
+func (r rect) cy() float32 { return r.y + r.h/2 }
+
+// paneRects lays the tree out in unit space, the way the view does.
+func (l *Layout) paneRects(t *Tab) map[string]rect {
+	out := map[string]rect{}
+	var walkRect func(n *Node, r rect)
+	walkRect = func(n *Node, r rect) {
+		if n == nil {
+			return
+		}
+		if n.Pane != nil {
+			out[n.Pane.ID] = r
+			return
+		}
+		ratio := n.Ratio
+		if ratio <= 0 || ratio >= 1 {
+			ratio = 0.5
+		}
+		if n.Vertical {
+			walkRect(n.A, rect{r.x, r.y, r.w, r.h * ratio})
+			walkRect(n.B, rect{r.x, r.y + r.h*ratio, r.w, r.h * (1 - ratio)})
+		} else {
+			walkRect(n.A, rect{r.x, r.y, r.w * ratio, r.h})
+			walkRect(n.B, rect{r.x + r.w*ratio, r.y, r.w * (1 - ratio), r.h})
+		}
+	}
+	if t != nil && t.Root != nil {
+		walkRect(t.Root, rect{0, 0, 1, 1})
+	}
+	return out
+}
+
+// FocusDirection moves the focus to the nearest pane in dir ("left",
+// "right", "up", "down"). Returns true when it moved.
+func (l *Layout) FocusDirection(dir string) bool {
+	t := l.ActiveTab()
+	if t == nil || t.Zoom != "" {
+		return false
+	}
+	rects := l.paneRects(t)
+	cur, ok := rects[t.Focus]
+	if !ok {
+		return false
+	}
+	best := ""
+	bestScore := float32(1e9)
+	for id, r := range rects {
+		if id == t.Focus {
+			continue
+		}
+		var away, ortho float32
+		switch dir {
+		case "left":
+			if !(r.cx() < cur.cx()-0.001) {
+				continue
+			}
+			away, ortho = cur.cx()-r.cx(), absF(r.cy()-cur.cy())
+		case "right":
+			if !(r.cx() > cur.cx()+0.001) {
+				continue
+			}
+			away, ortho = r.cx()-cur.cx(), absF(r.cy()-cur.cy())
+		case "up":
+			if !(r.cy() < cur.cy()-0.001) {
+				continue
+			}
+			away, ortho = cur.cy()-r.cy(), absF(r.cx()-cur.cx())
+		case "down":
+			if !(r.cy() > cur.cy()+0.001) {
+				continue
+			}
+			away, ortho = r.cy()-cur.cy(), absF(r.cx()-cur.cx())
+		default:
+			continue
+		}
+		score := away + 2*ortho
+		if score < bestScore {
+			bestScore = score
+			best = id
+		}
+	}
+	if best == "" {
+		return false
+	}
+	t.Focus = best
+	l.bump()
+	return true
+}
+
+func absF(f float32) float32 {
+	if f < 0 {
+		return -f
+	}
+	return f
+}
+
 // PruneAddress drops panes whose terminal is gone (not in known).
 func (l *Layout) PruneAddress(known map[string]bool) {
 	changed := false

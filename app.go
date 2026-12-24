@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"sternelee/herdr-go/internal/herd"
+	"sternelee/herdr-go/internal/term"
 
 	"github.com/nsgo-dev/nsgo"
 	"github.com/nsgo-dev/nsgo/core"
@@ -21,6 +22,7 @@ func Root(cx *core.Scope) core.Node {
 	// the per-pane state maps start fresh with each root.
 	gridStates = map[string]*gridState{}
 	splitStates = map[string]*splitState{}
+	paneWidths = map[string]*core.Signal[float32]{}
 	registerFonts(cx)
 	store := herd.NewStore(cx)
 	store.Connect()
@@ -29,13 +31,17 @@ func Root(cx *core.Scope) core.Node {
 	theme := core.NewSignal(cx, "Auto")
 	settingsOpen := core.NewSignal(cx, false)
 	paletteOpen := core.NewSignal(cx, false)
+	fontScale := core.NewSignal(cx, float32(1))
+	renameOpen := core.NewSignal(cx, false)
+	renameDraft := core.NewSignal(cx, "")
+	renameCtl = &renameState{open: renameOpen, draft: renameDraft}
 	if cx.Env().Idiom() == core.IdiomWatch {
 		return watchRoot(cx, store, draft)
 	}
 	// Narrow windows (phones) open with the sidebar folded; the header's
 	// toggle brings the herd forward.
 	sidebarOpen := core.NewSignal(cx, cx.Env().Window().Width >= 700)
-	bindShortcuts(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, draft)
+	bindShortcuts(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, draft, fontScale)
 
 	shell := ui.SidebarShell{
 		Sidebar: []core.Node{agentsSidebar(cx, store, func() {
@@ -54,20 +60,21 @@ func Root(cx *core.Scope) core.Node {
 			headerRow(cx, store, draft, settingsOpen, paletteOpen, sidebarOpen),
 		},
 		Content: []core.Node{
-			contentArea(cx, store, theme, draft),
+			contentArea(cx, store, theme, draft, fontScale),
 		},
 	}
 	return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
 		shell,
-		settingsSheet(cx, theme, settingsOpen),
-		palette(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen),
+		settingsSheet(cx, theme, settingsOpen, fontScale),
+		renameSheet(cx, store, renameOpen, renameDraft),
+		palette(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, fontScale),
 	}}
 }
 
 // contentArea is the tab strip over the active tab's split tree, both
 // rebuilt when the layout changes. The shell's header is one fixed-height
 // row, so the strip lives at the top of the content instead of doubling it.
-func contentArea(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string]) core.Node {
+func contentArea(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], scale *core.Signal[float32]) core.Node {
 	return core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)}, Children: []core.Node{
 		core.Dynamic(func(cx *core.Scope) core.Node {
 			store.Layout.Version.Get()
@@ -76,7 +83,7 @@ func contentArea(cx *core.Scope, store *herd.Store, theme *core.Signal[string], 
 		core.Dynamic(func(cx *core.Scope) core.Node {
 			store.Layout.Version.Get()
 			return core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)},
-				Children: []core.Node{workspaceView(cx, store, theme, draft)}}
+				Children: []core.Node{workspaceView(cx, store, theme, draft, scale)}}
 		}),
 	}}
 }
@@ -133,14 +140,43 @@ func openName(store *herd.Store) string {
 // bindShortcuts installs the window's global keys: mod is Command on
 // Apple platforms and Control elsewhere, with Shift on letters where
 // Control is the terminal's own modifier, as gorex does it.
-func bindShortcuts(cx *core.Scope, store *herd.Store, theme *core.Signal[string], paletteOpen, settingsOpen, sidebarOpen *core.Signal[bool], draft *core.Signal[string]) {
-	for key, fn := range shortcutTable(store, theme, paletteOpen, settingsOpen, sidebarOpen) {
+func bindShortcuts(cx *core.Scope, store *herd.Store, theme *core.Signal[string], paletteOpen, settingsOpen, sidebarOpen *core.Signal[bool], draft *core.Signal[string], scale *core.Signal[float32]) {
+	table := shortcutTable(store, theme, paletteOpen, settingsOpen, sidebarOpen, scale)
+	for key, fn := range table {
 		fn := fn
 		cx.OnKey(key, fn)
 	}
+	// gorex's ⌘P as well as ⇧⌘P; Control+Tab cycles tabs everywhere.
+	cx.OnKey("mod+p", func() { paletteOpen.Set(true) })
+	cx.OnKey("ctrl+tab", func() { cycleTab(store, 1) })
+	cx.OnKey("ctrl+shift+tab", func() { cycleTab(store, -1) })
 }
 
-func shortcutTable(store *herd.Store, theme *core.Signal[string], paletteOpen, settingsOpen, sidebarOpen *core.Signal[bool]) map[string]func() {
+// cycleTab switches to the next/previous tab, wrapping.
+func cycleTab(store *herd.Store, delta int) {
+	n := len(store.Layout.Tabs)
+	if n == 0 {
+		return
+	}
+	next := (store.Layout.Active + delta + n) % n
+	store.SetActiveTab(next)
+}
+
+// adjustScale nudges the terminal text size between 80% and 140%.
+func adjustScale(scale *core.Signal[float32], delta float32) {
+	v := scale.Get() + delta
+	if v < 0.8 {
+		v = 0.8
+	}
+	if v > 1.4 {
+		v = 1.4
+	}
+	// Keep steps on tenths so it reads as 80%…140%.
+	v = float32(int(v*10+0.5)) / 10
+	scale.Set(v)
+}
+
+func shortcutTable(store *herd.Store, theme *core.Signal[string], paletteOpen, settingsOpen, sidebarOpen *core.Signal[bool], scale *core.Signal[float32]) map[string]func() {
 	focusID := func() string {
 		if tab := store.Layout.ActiveTab(); tab != nil {
 			return tab.Focus
@@ -164,17 +200,42 @@ func shortcutTable(store *herd.Store, theme *core.Signal[string], paletteOpen, s
 		shortcutKey("refresh"):   func() { store.Refresh() },
 		shortcutKey("sidebar"):   func() { sidebarOpen.Set(!sidebarOpen.Get()) },
 		shortcutKey("settings"):  func() { settingsOpen.Set(true) },
-		"mod+1":                  func() { store.SetActiveTab(0) },
-		"mod+2":                  func() { store.SetActiveTab(1) },
-		"mod+3":                  func() { store.SetActiveTab(2) },
-		"mod+4":                  func() { store.SetActiveTab(3) },
-		"mod+5":                  func() { store.SetActiveTab(4) },
-		"mod+6":                  func() { store.SetActiveTab(5) },
-		"mod+7":                  func() { store.SetActiveTab(6) },
-		"mod+8":                  func() { store.SetActiveTab(7) },
-		"mod+9":                  func() { store.SetActiveTab(8) },
+		shortcutKey("renameTab"): func() {
+			if tab := store.Layout.ActiveTab(); tab != nil {
+				openRenameTab(store, tab)
+			}
+		},
+		shortcutKey("clear"): func() {
+			if tab := store.Layout.ActiveTab(); tab != nil {
+				if _, p := herd.FindPane(tab, tab.Focus); p != nil && p.Address != "" && !p.Chat {
+					store.GridInput(p.Address, "l", termModsCtrl)
+				}
+			}
+		},
+		shortcutKey("zoomIn"):     func() { adjustScale(scale, 0.1) },
+		shortcutKey("zoomOut"):    func() { adjustScale(scale, -0.1) },
+		shortcutKey("zoomReset"):  func() { scale.Set(1) },
+		shortcutKey("focusLeft"):  func() { store.FocusDirection("left") },
+		shortcutKey("focusRight"): func() { store.FocusDirection("right") },
+		shortcutKey("focusUp"):    func() { store.FocusDirection("up") },
+		shortcutKey("focusDown"):  func() { store.FocusDirection("down") },
+		"mod+=":                   func() { adjustScale(scale, 0.1) },
+		"mod+-":                   func() { adjustScale(scale, -0.1) },
+		"mod+0":                   func() { scale.Set(1) },
+		"mod+1":                   func() { store.SetActiveTab(0) },
+		"mod+2":                   func() { store.SetActiveTab(1) },
+		"mod+3":                   func() { store.SetActiveTab(2) },
+		"mod+4":                   func() { store.SetActiveTab(3) },
+		"mod+5":                   func() { store.SetActiveTab(4) },
+		"mod+6":                   func() { store.SetActiveTab(5) },
+		"mod+7":                   func() { store.SetActiveTab(6) },
+		"mod+8":                   func() { store.SetActiveTab(7) },
+		"mod+9":                   func() { store.SetActiveTab(8) },
 	}
 }
+
+// termModsCtrl is the Control modifier for terminal keys.
+var termModsCtrl = term.Mods{Ctrl: true}
 
 // The canonical shortcut per action: "mod" on Apple, Control+Shift on
 // the others. Both forms are accepted in the palette's labels.
@@ -192,6 +253,15 @@ func shortcutDefs() map[string]struct{ apple, other, label string } {
 		"refresh":    {"mod+r", "ctrl+shift+r", "⌘R"},
 		"sidebar":    {"mod+b", "ctrl+shift+b", "⌘B"},
 		"settings":   {"mod+comma", "ctrl+shift+comma", "⌘,"},
+		"renameTab":  {"mod+shift+r", "ctrl+shift+r", "⇧⌘R / Ctrl+Shift+R"},
+		"clear":      {"mod+k", "ctrl+shift+k", "⌘K / Ctrl+Shift+K"},
+		"zoomIn":     {"mod+=", "ctrl+shift+=", "⌘+ / Ctrl+="},
+		"zoomOut":    {"mod+-", "ctrl+-", "⌘− / Ctrl+-"},
+		"zoomReset":  {"mod+0", "ctrl+0", "⌘0 / Ctrl+0"},
+		"focusLeft":  {"alt+left", "alt+left", "⌥← / Alt+←"},
+		"focusRight": {"alt+right", "alt+right", "⌥→ / Alt+→"},
+		"focusUp":    {"alt+up", "alt+up", "⌥↑ / Alt+↑"},
+		"focusDown":  {"alt+down", "alt+down", "⌥↓ / Alt+↓"},
 	}
 }
 
@@ -434,8 +504,60 @@ func statusColorOf(cx *core.Scope, word string) core.Color {
 	return c.Muted()
 }
 
-// settingsSheet picks the terminal's colours.
-func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal[bool]) core.Node {
+// renameState is the open rename sheet's target and signals.
+type renameState struct {
+	open  *core.Signal[bool]
+	draft *core.Signal[string]
+	id    string
+}
+
+var renameCtl *renameState
+
+// openRenameTab opens the rename sheet for a tab.
+func openRenameTab(store *herd.Store, t *herd.Tab) {
+	if renameCtl == nil || t == nil {
+		return
+	}
+	renameCtl.id = t.ID
+	renameCtl.draft.Set(t.Title)
+	renameCtl.open.Set(true)
+}
+
+// renameSheet edits the active tab's name; an empty name follows the
+// focused pane again.
+func renameSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], draft *core.Signal[string]) core.Node {
+	c := ui.ColorsOf(cx)
+	save := func() {
+		if renameCtl != nil {
+			for i, tab := range store.Layout.Tabs {
+				if tab.ID == renameCtl.id {
+					store.RenameTab(i, draft.Get())
+					break
+				}
+			}
+		}
+		open.Set(false)
+	}
+	return ui.Sheet{
+		Open:    open.Get,
+		OnClose: func() { open.Set(false) },
+		Label:   "Rename tab",
+		TestID:  "rename-sheet",
+		Children: []core.Node{
+			core.Text{Content: "Rename tab", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+			ui.Input{Value: draft.Get, OnChange: draft.Set, Label: "Tab name",
+				Placeholder: "Empty follows the pane", TestID: "rename-input",
+				OnSubmit: func(string) { save() }},
+			hStack(core.Style{Gap: 8}, []core.Node{
+				ui.Button{Text: "Cancel", Variant: ui.ButtonSecondary, OnPress: func() { open.Set(false) }, TestID: "rename-cancel"},
+				ui.Button{Text: "Rename", OnPress: save, TestID: "rename-save"},
+			}),
+		},
+	}
+}
+
+// settingsSheet picks the terminal's colours and text size.
+func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal[bool], scale *core.Signal[float32]) core.Node {
 	opts := make([]ui.Option[string], 0, len(uiThemeNames()))
 	for _, name := range uiThemeNames() {
 		opts = append(opts, ui.Option[string]{Value: name, Label: name})
@@ -463,6 +585,14 @@ func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal
 				},
 				Style: core.Style{FontSize: 12, Color: c.Muted()},
 			},
+			core.Text{Content: "Text size", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+			hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+				ui.Button{Text: "−", Label: "Smaller text", Variant: ui.ButtonSecondary, OnPress: func() { adjustScale(scale, -0.1) }, TestID: "scale-down"},
+				core.Text{ContentFunc: func() string { return fmt.Sprintf("%d%%", int(scale.Get()*100+0.5)) },
+					Style: core.Style{FontSize: 13, Color: c.Text(), MinWidth: core.Pt(48)}, TestID: "scale-value"},
+				ui.Button{Text: "+", Label: "Larger text", Variant: ui.ButtonSecondary, OnPress: func() { adjustScale(scale, 0.1) }, TestID: "scale-up"},
+				ui.Button{Text: "Reset", Variant: ui.ButtonGhost, OnPress: func() { scale.Set(1) }, TestID: "scale-reset"},
+			}),
 		},
 	}
 }

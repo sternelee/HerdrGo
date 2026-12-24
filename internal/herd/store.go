@@ -241,6 +241,20 @@ func (s *Store) Select(address string) {
 	s.syncPanes()
 }
 
+// FocusDirection moves the focus to the pane in dir and re-syncs.
+func (s *Store) FocusDirection(dir string) bool {
+	if !s.Layout.FocusDirection(dir) {
+		return false
+	}
+	s.syncPanes()
+	return true
+}
+
+// MoveTab moves tab i by delta.
+func (s *Store) MoveTab(i, delta int) {
+	s.Layout.MoveTab(i, delta)
+}
+
 // FocusPane gives a pane the focus and re-syncs attaches and the chat
 // poller. Engine goroutine.
 func (s *Store) FocusPane(paneID string) {

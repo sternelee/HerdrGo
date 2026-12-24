@@ -17,7 +17,7 @@ import (
 
 // palette is the command dialog. open is the signal the shortcuts and the
 // header button set.
-func palette(cx *core.Scope, store *herd.Store, theme *core.Signal[string], open *core.Signal[bool], settingsOpen, sidebarOpen *core.Signal[bool]) core.Node {
+func palette(cx *core.Scope, store *herd.Store, theme *core.Signal[string], open *core.Signal[bool], settingsOpen, sidebarOpen *core.Signal[bool], scale *core.Signal[float32]) core.Node {
 	return ui.CommandDialog{
 		Open: open.Get,
 		OnOpenChange: func(v bool, _ base.Reason) {
@@ -31,7 +31,7 @@ func palette(cx *core.Scope, store *herd.Store, theme *core.Signal[string], open
 			Items:       func() []base.CommandItem { return paletteItems(store) },
 			OnSelect: func(id string) {
 				open.Set(false)
-				runPaletteItem(store, theme, settingsOpen, sidebarOpen, id)
+				runPaletteItem(store, theme, settingsOpen, sidebarOpen, scale, id)
 			},
 		},
 	}
@@ -41,14 +41,27 @@ func paletteItems(store *herd.Store) []base.CommandItem {
 	items := []base.CommandItem{
 		{ID: "cmd:newtab", Label: "New tab", Keywords: []string{"tab"}, Group: "Tabs", Icon: lucide.Plus(), Shortcut: shortcutLabel("newtab")},
 		{ID: "cmd:closetab", Label: "Close tab", Group: "Tabs", Icon: lucide.X(), Shortcut: shortcutLabel("closetab")},
+		{ID: "cmd:prevtab", Label: "Previous tab", Keywords: []string{"tab"}, Group: "Tabs", Icon: lucide.ArrowLeft(), Shortcut: "Ctrl+Shift+Tab"},
+		{ID: "cmd:nexttab", Label: "Next tab", Keywords: []string{"tab"}, Group: "Tabs", Icon: lucide.ArrowRight(), Shortcut: "Ctrl+Tab"},
+		{ID: "cmd:movetableft", Label: "Move tab left", Group: "Tabs", Icon: lucide.ArrowLeft()},
+		{ID: "cmd:movetabright", Label: "Move tab right", Group: "Tabs", Icon: lucide.ArrowRight()},
+		{ID: "cmd:rename", Label: "Rename tab…", Keywords: []string{"tab", "name"}, Group: "Tabs", Icon: lucide.Pencil(), Shortcut: shortcutLabel("renameTab")},
 		{ID: "cmd:split-right", Label: "Split right", Keywords: []string{"pane", "vertical"}, Group: "Panes", Icon: lucide.Columns2(), Shortcut: shortcutLabel("splitRight")},
 		{ID: "cmd:split-down", Label: "Split down", Keywords: []string{"pane", "horizontal"}, Group: "Panes", Icon: lucide.Rows2(), Shortcut: shortcutLabel("splitDown")},
 		{ID: "cmd:close-pane", Label: "Close pane", Group: "Panes", Icon: lucide.X(), Shortcut: shortcutLabel("closePane")},
 		{ID: "cmd:zoom", Label: "Zoom / unzoom pane", Group: "Panes", Icon: lucide.Maximize2(), Shortcut: shortcutLabel("zoom")},
 		{ID: "cmd:chat", Label: "Toggle terminal / transcript", Group: "Panes", Icon: lucide.MessageSquare(), Shortcut: shortcutLabel("chat")},
+		{ID: "cmd:focus-left", Label: "Focus pane left", Group: "Panes", Icon: lucide.ArrowLeft(), Shortcut: shortcutLabel("focusLeft")},
+		{ID: "cmd:focus-right", Label: "Focus pane right", Group: "Panes", Icon: lucide.ArrowRight(), Shortcut: shortcutLabel("focusRight")},
+		{ID: "cmd:focus-up", Label: "Focus pane up", Group: "Panes", Icon: lucide.ArrowUp(), Shortcut: shortcutLabel("focusUp")},
+		{ID: "cmd:focus-down", Label: "Focus pane down", Group: "Panes", Icon: lucide.ArrowDown(), Shortcut: shortcutLabel("focusDown")},
+		{ID: "cmd:clear", Label: "Clear terminal", Keywords: []string{"clear", "screen"}, Group: "Panes", Icon: lucide.Eraser(), Shortcut: shortcutLabel("clear")},
 		{ID: "cmd:new-agent", Label: "New shell", Keywords: []string{"agent", "terminal"}, Group: "App", Icon: lucide.Terminal(), Shortcut: shortcutLabel("newAgent")},
 		{ID: "cmd:refresh", Label: "Refresh", Group: "App", Icon: lucide.RefreshCw(), Shortcut: shortcutLabel("refresh")},
 		{ID: "cmd:sidebar", Label: "Toggle sidebar", Group: "App", Icon: lucide.PanelLeft(), Shortcut: shortcutLabel("sidebar")},
+		{ID: "cmd:zoom-in", Label: "Text size: Larger", Group: "App", Icon: lucide.ZoomIn(), Shortcut: shortcutLabel("zoomIn")},
+		{ID: "cmd:zoom-out", Label: "Text size: Smaller", Group: "App", Icon: lucide.ZoomOut(), Shortcut: shortcutLabel("zoomOut")},
+		{ID: "cmd:zoom-reset", Label: "Text size: Reset", Group: "App", Icon: lucide.RotateCcw(), Shortcut: shortcutLabel("zoomReset")},
 		{ID: "cmd:settings", Label: "Settings…", Group: "App", Icon: lucide.Settings()},
 	}
 	for i, name := range uiThemeNames() {
@@ -88,12 +101,44 @@ func programGlyph(t herd.Terminal) *core.SVG {
 	return lucide.SquareTerminal()
 }
 
-func runPaletteItem(store *herd.Store, theme *core.Signal[string], settingsOpen, sidebarOpen *core.Signal[bool], id string) {
+func runPaletteItem(store *herd.Store, theme *core.Signal[string], settingsOpen, sidebarOpen *core.Signal[bool], scale *core.Signal[float32], id string) {
 	switch {
 	case id == "cmd:newtab":
 		store.NewTab()
 	case id == "cmd:closetab":
 		store.CloseTab(store.Layout.Active)
+	case id == "cmd:prevtab":
+		cycleTab(store, -1)
+	case id == "cmd:nexttab":
+		cycleTab(store, 1)
+	case id == "cmd:movetableft":
+		store.MoveTab(store.Layout.Active, -1)
+	case id == "cmd:movetabright":
+		store.MoveTab(store.Layout.Active, 1)
+	case id == "cmd:rename":
+		if tab := store.Layout.ActiveTab(); tab != nil {
+			openRenameTab(store, tab)
+		}
+	case id == "cmd:focus-left":
+		store.FocusDirection("left")
+	case id == "cmd:focus-right":
+		store.FocusDirection("right")
+	case id == "cmd:focus-up":
+		store.FocusDirection("up")
+	case id == "cmd:focus-down":
+		store.FocusDirection("down")
+	case id == "cmd:clear":
+		if tab := store.Layout.ActiveTab(); tab != nil {
+			if _, p := herd.FindPane(tab, tab.Focus); p != nil && p.Address != "" && !p.Chat {
+				store.GridInput(p.Address, "l", termModsCtrl)
+			}
+		}
+	case id == "cmd:zoom-in":
+		adjustScale(scale, 0.1)
+	case id == "cmd:zoom-out":
+		adjustScale(scale, -0.1)
+	case id == "cmd:zoom-reset":
+		scale.Set(1)
 	case id == "cmd:split-right":
 		store.SplitFocused(false)
 	case id == "cmd:split-down":

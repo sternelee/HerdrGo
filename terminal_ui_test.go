@@ -32,7 +32,7 @@ func TestThemeResolve(t *testing.T) {
 }
 
 func TestCellAtAndOrder(t *testing.T) {
-	c := cellAt(core.Point{X: 20, Y: 40})
+	c := cellAt(core.Point{X: 20, Y: 40}, 1)
 	if c.X != 2 || c.Y != 2 || !c.Set {
 		t.Fatalf("cellAt = %+v", c)
 	}

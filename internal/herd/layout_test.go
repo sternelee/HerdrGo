@@ -120,3 +120,56 @@ func TestLayoutTabsZoomRatioChat(t *testing.T) {
 		t.Fatalf("close tab left %d", len(l.Tabs))
 	}
 }
+
+func TestLayoutFocusDirection(t *testing.T) {
+	l := newTestLayout()
+	left := l.OpenAddress("t1")
+	right := l.Split("", false, "t2")
+	// Focus is on right; left of it is t1.
+	if !l.FocusDirection("left") {
+		t.Fatal("focus left did not move")
+	}
+	if _, p := FindPane(l.ActiveTab(), l.ActiveTab().Focus); p.ID != left.ID {
+		t.Fatalf("focus %q, want left", p.ID)
+	}
+	if !l.FocusDirection("right") {
+		t.Fatal("focus right did not move")
+	}
+	if l.ActiveTab().Focus != right.ID {
+		t.Fatalf("focus %q, want right", l.ActiveTab().Focus)
+	}
+	// No pane further right: no move.
+	if l.FocusDirection("right") {
+		t.Fatal("focus right should not move past the edge")
+	}
+	// Split down: up/down walk the vertical split.
+	down := l.Split("", true, "t3")
+	if !l.FocusDirection("up") {
+		t.Fatal("focus up did not move")
+	}
+	if l.ActiveTab().Focus != right.ID {
+		t.Fatalf("focus up = %q, want %q", l.ActiveTab().Focus, right.ID)
+	}
+	if !l.FocusDirection("down") {
+		t.Fatal("focus down did not move")
+	}
+	if l.ActiveTab().Focus != down.ID {
+		t.Fatalf("focus down = %q, want %q", l.ActiveTab().Focus, down.ID)
+	}
+	_ = left
+}
+
+func TestLayoutMoveTab(t *testing.T) {
+	l := newTestLayout()
+	l.OpenAddress("t1")
+	l.NewTab()
+	l.OpenAddress("t2")
+	l.MoveTab(1, -1)
+	if l.Tabs[0].Root.Pane.Address != "t2" || l.Tabs[1].Root.Pane.Address != "t1" {
+		t.Fatalf("order after move: %q, %q", l.Tabs[0].Root.Pane.Address, l.Tabs[1].Root.Pane.Address)
+	}
+	// The active tab stays the moved one.
+	if l.ActiveTab().Root.Pane.Address != "t2" {
+		t.Fatal("active tab did not follow the move")
+	}
+}

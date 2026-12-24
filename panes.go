@@ -1,10 +1,11 @@
 package main
 
-// The workspace: the tab strip over each tab's tree of split panes, each
-// pane a card with its program's header over a terminal grid or a
-// transcript.
+// The workspace, after gorex's look: a rounded pill track of tabs with
+// program tiles, and pane cards with a program header over the terminal
+// grid or the transcript.
 
 import (
+	"fmt"
 	"strings"
 
 	"sternelee/herdr-go/internal/herd"
@@ -16,20 +17,20 @@ import (
 
 // workspaceView renders the active tab's tree. The caller wraps it in a
 // Dynamic on Layout.Version so structural changes rebuild it.
-func workspaceView(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string]) core.Node {
+func workspaceView(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], scale *core.Signal[float32]) core.Node {
 	tab := store.Layout.ActiveTab()
 	if tab == nil {
 		return emptyWorkspace(cx, store)
 	}
 	if tab.Zoom != "" {
 		if _, p := herd.FindPane(tab, tab.Zoom); p != nil {
-			return renderPane(cx, store, theme, draft, tab, p)
+			return renderPane(cx, store, theme, draft, scale, tab, p)
 		}
 	}
 	if tab.Root == nil {
 		return emptyWorkspace(cx, store)
 	}
-	return renderNode(cx, store, theme, draft, tab, tab.Root, true)
+	return renderNode(cx, store, theme, draft, scale, tab, tab.Root)
 }
 
 func emptyWorkspace(cx *core.Scope, store *herd.Store) core.Node {
@@ -42,14 +43,14 @@ func emptyWorkspace(cx *core.Scope, store *herd.Store) core.Node {
 
 // renderNode lays out one node of the split tree: a pane card at a leaf,
 // or two children around a draggable divider at a split.
-func renderNode(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], tab *herd.Tab, n *herd.Node, root bool) core.Node {
+func renderNode(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], scale *core.Signal[float32], tab *herd.Tab, n *herd.Node) core.Node {
 	if n == nil {
 		return core.View{}
 	}
 	if n.Pane != nil {
-		return renderPane(cx, store, theme, draft, tab, n.Pane)
+		return renderPane(cx, store, theme, draft, scale, tab, n.Pane)
 	}
-	return splitNode{store: store, theme: theme, draft: draft, tab: tab, node: n}.Render(cx)
+	return splitNode{store: store, theme: theme, draft: draft, scale: scale, tab: tab, node: n}.Render(cx)
 }
 
 // splitState remembers a split's drag between rebuilds.
@@ -57,7 +58,6 @@ type splitState struct {
 	ref      *core.Ref
 	dragging *core.Signal[bool]
 	start    *core.Signal[float32]
-	startRat *core.Signal[float32]
 }
 
 var splitStates = map[string]*splitState{}
@@ -70,7 +70,6 @@ func stateOfSplit(cx *core.Scope, id string) *splitState {
 		ref:      &core.Ref{},
 		dragging: core.NewSignal(cx, false),
 		start:    core.NewSignal(cx, float32(0)),
-		startRat: core.NewSignal(cx, float32(0)),
 	}
 	splitStates[id] = st
 	return st
@@ -80,6 +79,7 @@ type splitNode struct {
 	store *herd.Store
 	theme *core.Signal[string]
 	draft *core.Signal[string]
+	scale *core.Signal[float32]
 	tab   *herd.Tab
 	node  *herd.Node
 }
@@ -93,16 +93,15 @@ func (s splitNode) Render(cx *core.Scope) core.Node {
 	if n.Vertical {
 		dir = core.Column
 	}
-	childA := renderNode(cx, s.store, s.theme, s.draft, s.tab, n.A, false)
-	childB := renderNode(cx, s.store, s.theme, s.draft, s.tab, n.B, false)
+	childA := renderNode(cx, s.store, s.theme, s.draft, s.scale, s.tab, n.A)
+	childB := renderNode(cx, s.store, s.theme, s.draft, s.scale, s.tab, n.B)
 
-	// The divider: drag moves the ratio by the pointer, double-click halves.
+	// The divider: drag moves its share to the pointer, double-click halves.
 	divider := core.View{
-		Style:  core.Style{Background: c.Border(), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
+		Style:  core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
 		TestID: "divider-" + n.ID,
 		OnPressDown: func(ev core.PressEvent) {
 			st.dragging.Set(true)
-			st.startRat.Set(n.Ratio)
 			if n.Vertical {
 				st.start.Set(float32(ev.PagePosition.Y))
 			} else {
@@ -117,77 +116,69 @@ func (s splitNode) Render(cx *core.Scope) core.Node {
 			if !ok {
 				return
 			}
-			var total float32
-			var pos, start float32
+			var total, pos float32
 			if n.Vertical {
 				total = float32(b.Size.Height)
 				pos = float32(ev.PagePosition.Y - b.Origin.Y)
-				start = st.start.Get() - float32(b.Origin.Y)
 			} else {
 				total = float32(b.Size.Width)
 				pos = float32(ev.PagePosition.X - b.Origin.X)
-				start = st.start.Get() - float32(b.Origin.X)
 			}
 			if total <= 0 {
 				return
 			}
-			_ = start
 			s.store.SetRatio(n.ID, pos/total)
 		},
 		OnPressUp: func(core.PressEvent) { st.dragging.Set(false) },
-		OnPress:   func(core.PressEvent) {},
+		OnPress: func(ev core.PressEvent) {
+			if ev.Clicks == 2 {
+				s.store.SetRatio(n.ID, 0.5)
+			}
+		},
 	}
-	aGrow, bGrow := n.Ratio, 1-n.Ratio
-	if aGrow <= 0 {
-		aGrow = 0.5
-	}
-	if bGrow <= 0 {
-		bGrow = 0.5
-	}
+	gripW, gripH := core.Points(3), core.Points(30)
 	if n.Vertical {
-		divider.Style.Height = core.Pt(6)
-		divider.Style.AlignSelf = core.AlignStretch
-	} else {
-		divider.Style.Width = core.Pt(6)
-		divider.Style.AlignSelf = core.AlignStretch
-	}
-	// Double-click on the divider resets to half.
-	divider.OnPress = func(ev core.PressEvent) {
-		if ev.Clicks == 2 {
-			s.store.SetRatio(n.ID, 0.5)
-		}
-	}
-	// A tiny grip line in the middle.
-	gripW, gripH := core.Points(2), core.Points(28)
-	if n.Vertical {
-		gripW, gripH = 28, 2
+		gripW, gripH = 30, 3
 	}
 	divider.Children = []core.Node{core.View{
-		Style: core.Style{Width: core.Pt(gripW), Height: core.Pt(gripH), Background: c.Muted(), CornerRadius: 2},
+		Style: core.Style{Width: core.Pt(gripW), Height: core.Pt(gripH), Background: c.Border(), CornerRadius: 2,
+			Hover: &core.Style{Background: c.Muted()}},
 	}}
+	if n.Vertical {
+		divider.Style.Height = core.Pt(8)
+		divider.Style.AlignSelf = core.AlignStretch
+	} else {
+		divider.Style.Width = core.Pt(8)
+		divider.Style.AlignSelf = core.AlignStretch
+	}
 
+	aGrow, bGrow := n.Ratio, 1-n.Ratio
+	if aGrow <= 0 || bGrow <= 0 {
+		aGrow, bGrow = 0.5, 0.5
+	}
 	return core.View{
 		Ref:   st.ref,
-		Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0), Direction: dir},
+		Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0), Direction: dir, Background: c.Background()},
 		Children: []core.Node{
-			core.View{Style: core.Style{FlexGrow: aGrow, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), MinHeight: core.Pt(0)}, Children: []core.Node{childA}},
+			core.View{Style: core.Style{FlexGrow: aGrow, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), MinHeight: core.Pt(0), Padding: core.All(3)},
+				Children: []core.Node{childA}},
 			divider,
-			core.View{Style: core.Style{FlexGrow: bGrow, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), MinHeight: core.Pt(0)}, Children: []core.Node{childB}},
+			core.View{Style: core.Style{FlexGrow: bGrow, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), MinHeight: core.Pt(0), Padding: core.All(3)},
+				Children: []core.Node{childB}},
 		},
 	}
 }
 
-// renderPane draws one pane card: its header and its grid or transcript.
-func renderPane(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], tab *herd.Tab, p *herd.Pane) core.Node {
+// renderPane draws one pane card: a rounded card with its program header
+// over the terminal grid or transcript.
+func renderPane(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], scale *core.Signal[float32], tab *herd.Tab, p *herd.Pane) core.Node {
 	c := ui.ColorsOf(cx)
 	focused := tab.Focus == p.ID
 	if p.Address == "" {
 		return emptyPane(cx, store, p, focused)
 	}
 
-	// The pane's header line: glyph, name, title, then the buttons.
-	glyph := terminalGlyph(store, p.Address)
-
+	prog := terminalProgramOf(store, p.Address)
 	zoomLabel := "Zoom pane"
 	if tab.Zoom == p.ID {
 		zoomLabel = "Unzoom pane"
@@ -229,73 +220,341 @@ func renderPane(cx *core.Scope, store *herd.Store, theme *core.Signal[string], d
 		)
 	}
 
-	headerChildren := []core.Node{}
-	if glyph != nil {
-		headerChildren = append(headerChildren, core.Icon{SVG: glyph, Style: core.Style{Width: core.Pt(14), Height: core.Pt(14), Color: c.Text()}})
-	}
-	headerChildren = append(headerChildren,
-		core.Text{ContentFunc: func() string { return terminalName(store, p.Address) }, Style: core.Style{FontSize: 12.5, FontWeight: core.FontWeightSemibold, Color: c.Text()}, TestID: "pane-name"},
-		core.Text{ContentFunc: func() string { return paneSubtitle(store, p) }, Style: core.Style{FontSize: 12, Color: c.Muted(), FlexShrink: core.Shrink(1)}, TestID: "pane-title"},
-		core.View{Style: core.Style{FlexGrow: 1}},
-	)
-	headerChildren = append(headerChildren, buttons...)
+	width := paneWidthOf(cx, p.ID)
+	header := core.Dynamic(func(cx *core.Scope) core.Node {
+		w := width.Get()
+		children := []core.Node{programTile(cx, prog, 18, 15)}
+		// Narrow panes drop the name, then the title, so the buttons keep
+		// their room.
+		if w >= 230 {
+			children = append(children, core.Text{
+				ContentFunc: func() string { return terminalName(store, p.Address) },
+				Style:       core.Style{FontSize: 12.5, FontWeight: core.FontWeightSemibold, Color: c.Text()},
+				TestID:      "pane-name",
+			})
+		}
+		if w >= 300 {
+			children = append(children, core.Text{
+				ContentFunc: func() string { return paneSubtitle(store, p.Address) },
+				Style:       core.Style{FontSize: 12, Color: c.Muted(), FlexShrink: core.Shrink(1)},
+				MaxLines:    1,
+				TestID:      "pane-title",
+			})
+		}
+		children = append(children, core.View{Style: core.Style{FlexGrow: 1}}, activityBadge(cx, store, p.Address))
+		children = append(children, buttons...)
+		return hStack(core.Style{Padding: core.Symmetric(4, 8), Gap: 6, AlignItems: core.AlignCenter,
+			Background: c.Inset(), Height: core.Pt(31)}, children)
+	})
 
-	focusRing := core.Style{}
-	if focused {
-		focusRing = core.Style{BorderColor: c.Accent(), BorderWidth: 1}
+	card := core.Style{
+		FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0),
+		Background: c.Background(), CornerRadius: 10, BorderWidth: 1, BorderColor: c.Border(),
+		Overflow: core.Hidden,
 	}
-	border := core.Style{BorderColor: c.Border(), BorderWidth: 1}
 	if focused {
-		border = focusRing
+		card.BorderColor = c.Accent()
+		card.Background = c.Surface()
 	}
 
 	var body core.Node
 	if p.Chat {
-		body = core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(10), Gap: 8}, Children: []core.Node{
+		body = core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(10), Gap: 8, Background: c.Surface()}, Children: []core.Node{
 			transcript(cx, store),
 			composer(cx, store, draft),
 		}}
 	} else {
-		body = TerminalGrid{Store: store, Address: p.Address, Theme: theme.Get, Family: monoFont(cx)}.Render(cx)
+		body = TerminalGrid{Store: store, Address: p.Address, Theme: theme.Get, Family: monoFont(cx),
+			Scale: func() float32 { return scale.Get() }}.Render(cx)
 	}
 
 	return core.View{
-		Style:  core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)}.Merge(border),
+		Style:  card,
 		TestID: "pane-" + p.Address,
 		OnPress: func(core.PressEvent) {
 			if !focused {
 				store.FocusPane(p.ID)
 			}
 		},
+		OnLayout: func(b core.Bounds) { width.Set(float32(b.Size.Width)) },
 		Children: []core.Node{
-			hStack(core.Style{Padding: core.Symmetric(4, 6), Gap: 6, AlignItems: core.AlignCenter,
-				Background: c.Inset(), Height: core.Pt(30)}, headerChildren),
+			header,
 			body,
 		},
 	}
 }
 
-// paneSubtitle is the terminal's own title or its status.
-func paneSubtitle(store *herd.Store, p *herd.Pane) string {
+// paneWidths remembers each pane's width so its header can drop the name
+// and title when the pane is narrow.
+var paneWidths = map[string]*core.Signal[float32]{}
+
+func paneWidthOf(cx *core.Scope, paneID string) *core.Signal[float32] {
+	if sig, ok := paneWidths[paneID]; ok {
+		return sig
+	}
+	sig := core.NewSignal(cx, float32(400))
+	paneWidths[paneID] = sig
+	return sig
+}
+
+// programTile is a program's colored tile: a rounded square with the
+// glyph on it, as gorex's tabs show.
+func programTile(cx *core.Scope, prog program, w, h core.Points) core.Node {
+	if prog.Glyph == nil {
+		prog.Glyph = lucide.SquareTerminal
+	}
+	return core.View{
+		Style: core.Style{Width: core.Pt(w), Height: core.Pt(h), Background: core.RGB(prog.TileBg),
+			CornerRadius: 5, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
+		Children: []core.Node{
+			core.Icon{SVG: prog.Glyph(), Style: core.Style{Width: core.Pt(h * 0.68), Height: core.Pt(h * 0.68), Color: core.RGB(prog.TileFg)}},
+		},
+	}
+}
+
+// activityBadge shows a program printing (a green dot) or asking for
+// attention (an amber dot), as gorex's panes do.
+func activityBadge(cx *core.Scope, store *herd.Store, address string) core.Node {
+	c := ui.ColorsOf(cx)
+	return core.View{
+		Style:  core.Style{Width: core.Pt(8), Height: core.Pt(8)},
+		TestID: "activity-" + address,
+		Children: []core.Node{core.Dynamic(func(cx *core.Scope) core.Node {
+			store.GridRev.Get()
+			word := ""
+			for _, t := range store.Terminals.Get() {
+				if t.Address == address {
+					word = t.Word()
+					break
+				}
+			}
+			switch {
+			case word == "blocked" || word == "error":
+				return dot(c.Warn())
+			case store.Printing(address):
+				return dot(c.Up())
+			}
+			return core.View{}
+		})},
+	}
+}
+
+func dot(col core.Color) core.Node {
+	return core.View{Style: core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: col}}
+}
+
+// programOfAddress resolves a terminal's program record.
+func terminalProgramOf(store *herd.Store, addr string) program {
+	for _, t := range store.Terminals.Get() {
+		if t.Address == addr {
+			return terminalProgram(t)
+		}
+	}
+	return program{Name: addr, Glyph: lucide.SquareTerminal, TileBg: 0x1d2420, TileFg: 0x5fd38d}
+}
+
+// tabDetail is the faint text after a tab's name: where its agent runs.
+func tabDetail(store *herd.Store, t *herd.Tab) string {
+	var p *herd.Pane
+	if _, fp := herd.FindPane(t, t.Focus); fp != nil {
+		p = fp
+	} else if ps := herd.AllPanes(t); len(ps) > 0 {
+		p = ps[0]
+	}
 	if p == nil || p.Address == "" {
 		return ""
 	}
-	store.GridRev.Get() // tracked: the pane's title follows new output
-	if t := store.GridTitle(p.Address); t != "" {
-		return t
+	for _, term := range store.Terminals.Get() {
+		if term.Address == p.Address {
+			if ws := term.Workspace(); ws != "" && ws != "~" {
+				return ws
+			}
+		}
 	}
-	return terminalStatus(store, p.Address)
+	return ""
 }
 
-// emptyPane draws a pane with no terminal: one button starts a new shell.
+// tabAttention reports whether any pane of a tab is blocked.
+func tabAttention(store *herd.Store, t *herd.Tab) bool {
+	for _, p := range herd.AllPanes(t) {
+		if p.Address == "" {
+			continue
+		}
+		for _, term := range store.Terminals.Get() {
+			if term.Address == p.Address {
+				if w := term.Word(); w == "blocked" || w == "error" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// tabBusy reports whether any pane of a tab is printing.
+func tabBusy(store *herd.Store, t *herd.Tab) bool {
+	for _, p := range herd.AllPanes(t) {
+		if p.Address != "" && store.Printing(p.Address) {
+			return true
+		}
+	}
+	return false
+}
+
+// tabStrip draws the pill track of tabs, each with its panes' program
+// tiles, its name and where it runs, and its close button, plus the plus
+// button for a new tab. The caller wraps it in a Dynamic on Layout.Version.
+func tabStrip(cx *core.Scope, store *herd.Store) core.Node {
+	c := ui.ColorsOf(cx)
+	var items []core.Node
+	for i, tab := range store.Layout.Tabs {
+		index := i
+		t := tab
+		active := i == store.Layout.Active
+		items = append(items, tabItem(cx, store, index, t, active))
+	}
+	items = append(items, ui.Button{
+		Icon: lucide.Plus, Label: "New tab", Variant: ui.ButtonGhost, Size: ui.SizeSmall,
+		Side: 24, IconSize: 14,
+		TestID:  "new-tab",
+		OnPress: store.NewTab,
+	})
+	track := core.View{
+		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 2, Padding: core.Symmetric(2, 3),
+			CornerRadius: 17, Background: c.Inset(), BorderWidth: 1, BorderColor: c.Border()},
+		Children: items,
+	}
+	return core.Scroll{
+		Horizontal: true, HideIndicator: true, TestID: "tabs",
+		Style:    core.Style{Height: core.Pt(36), FlexShrink: core.Shrink(0), Padding: core.Symmetric(2, 8), Background: c.Background()},
+		Children: []core.Node{track},
+	}
+}
+
+// tabItem draws one tab pill: the program tiles of its panes, the name and
+// faint detail, and its close button (or, inactive, an attention dot or
+// the printing dot).
+func tabItem(cx *core.Scope, store *herd.Store, i int, t *herd.Tab, active bool) core.Node {
+	c := ui.ColorsOf(cx)
+	style := core.Style{
+		Direction: core.Row, AlignItems: core.AlignCenter, Gap: 7, Height: core.Pt(28),
+		Padding: core.Symmetric(0, 8), CornerRadius: 14,
+		Hover: &core.Style{Background: c.Hover()},
+	}
+	if active {
+		style.Background = c.Raised()
+		style.BorderWidth = 1
+		style.BorderColor = c.Border()
+	}
+
+	// Tiles: the focused pane's program in front, up to three stacked.
+	panes := herd.AllPanes(t)
+	front := 0
+	for k, p := range panes {
+		if p.ID == t.Focus {
+			front = k
+			break
+		}
+	}
+	if front > 0 {
+		panes[0], panes[front] = panes[front], panes[0]
+	}
+	var tiles []core.Node
+	shown := 0
+	for _, p := range panes {
+		if p.Address == "" || shown >= 3 {
+			continue
+		}
+		tiles = append(tiles, programTile(cx, terminalProgramOf(store, p.Address), 20, 16))
+		shown++
+	}
+
+	nameCol := c.Muted()
+	if active {
+		nameCol = c.Text()
+	}
+	children := []core.Node{}
+	if len(tiles) > 0 {
+		children = append(children, core.View{Style: core.Style{Direction: core.Row, Gap: 1}, Children: tiles})
+	}
+	children = append(children,
+		core.Text{
+			ContentFunc: func() string { return tabTitle(store, t) },
+			Style:       core.Style{FontSize: 12.5, FontWeight: core.FontWeightMedium, Color: nameCol},
+			TestID:      "tab-title-" + index2str(i),
+		},
+		core.Text{
+			ContentFunc: func() string { return tabDetail(store, t) },
+			Style:       core.Style{FontSize: 11.5, Color: c.Muted()},
+		},
+	)
+
+	// End cap: close on the active tab, else a status dot, else nothing.
+	if active {
+		children = append(children, core.View{
+			Style:   core.Style{Padding: core.All(2), CornerRadius: 8, Hover: &core.Style{Background: c.Pressed()}},
+			TestID:  "tab-close-" + index2str(i),
+			OnPress: func(core.PressEvent) { store.CloseTab(i) },
+			Children: []core.Node{
+				core.Icon{SVG: lucide.X(), Style: core.Style{Width: core.Pt(11), Height: core.Pt(11), Color: c.Muted()}},
+			},
+		})
+	} else {
+		children = append(children, core.View{
+			Style:  core.Style{Width: core.Pt(8), Height: core.Pt(8)},
+			TestID: "tab-dot-" + index2str(i),
+			Children: []core.Node{core.Dynamic(func(cx *core.Scope) core.Node {
+				store.GridRev.Get()
+				store.Terminals.Get()
+				switch {
+				case tabAttention(store, t):
+					return dot(c.Warn())
+				case tabBusy(store, t):
+					return dot(c.Up())
+				}
+				return core.View{}
+			})},
+		})
+	}
+
+	return core.View{
+		Style:  style,
+		TestID: "tab-" + index2str(i),
+		OnPress: func(ev core.PressEvent) {
+			if ev.Clicks == 2 {
+				store.SetActiveTab(i)
+				openRenameTab(store, t)
+				return
+			}
+			store.SetActiveTab(i)
+		},
+		Children: children,
+	}
+}
+
+// paneSubtitle is the terminal's own title, or its status.
+func paneSubtitle(store *herd.Store, address string) string {
+	if address == "" {
+		return ""
+	}
+	store.GridRev.Get() // tracked: follows new output and activity
+	if t := store.GridTitle(address); t != "" {
+		return t
+	}
+	return terminalStatus(store, address)
+}
+
+// emptyPane draws a pane with no terminal: a dashed card with one button.
 func emptyPane(cx *core.Scope, store *herd.Store, p *herd.Pane, focused bool) core.Node {
 	c := ui.ColorsOf(cx)
-	border := core.Style{BorderColor: c.Border(), BorderWidth: 1, BorderStyle: core.BorderDashed}
+	border := core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0),
+		AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 10,
+		BorderColor: c.Border(), BorderWidth: 1, BorderStyle: core.BorderDashed, CornerRadius: 10}
 	if focused {
 		border.BorderColor = c.Accent()
 	}
 	return core.View{
-		Style:  core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 10}.Merge(border),
+		Style:  border,
 		TestID: "pane-empty",
 		OnPress: func(core.PressEvent) {
 			store.FocusPane(p.ID)
@@ -310,56 +569,6 @@ func emptyPane(cx *core.Scope, store *herd.Store, p *herd.Pane, focused bool) co
 	}
 }
 
-// tabStrip draws the tabs, each with a title and a close button, and a
-// plus button for a new tab.
-func tabStrip(cx *core.Scope, store *herd.Store) core.Node {
-	c := ui.ColorsOf(cx)
-	items := []core.Node{}
-	for i, tab := range store.Layout.Tabs {
-		index := i
-		t := tab
-		active := i == store.Layout.Active
-		bg := c.Background()
-		if active {
-			bg = c.Raised()
-		}
-		items = append(items, core.View{
-			Style:  core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4, Padding: core.Symmetric(4, 8), CornerRadius: 6, Background: bg},
-			TestID: "tab-" + index2str(index),
-			OnPress: func(core.PressEvent) {
-				store.SetActiveTab(index)
-			},
-			Children: []core.Node{
-				core.Text{
-					ContentFunc: func() string { return tabTitle(store, t) },
-					Style:       core.Style{FontSize: 12, FontWeight: core.FontWeightMedium, Color: map[bool]core.Color{true: c.Text(), false: c.Muted()}[active]},
-					TestID:      "tab-title-" + index2str(index),
-				},
-				core.View{
-					Style:   core.Style{Padding: core.All(2), CornerRadius: 4},
-					TestID:  "tab-close-" + index2str(index),
-					OnPress: func(core.PressEvent) { store.CloseTab(index) },
-					Children: []core.Node{
-						core.Icon{SVG: lucide.X(), Style: core.Style{Width: core.Pt(11), Height: core.Pt(11), Color: c.Muted()}},
-					},
-				},
-			},
-		})
-	}
-	items = append(items, ui.Button{
-		Icon: lucide.Plus, Label: "New tab", Variant: ui.ButtonGhost, Size: ui.SizeSmall,
-		TestID:  "new-tab",
-		OnPress: store.NewTab,
-	})
-	return core.Scroll{
-		Horizontal: true, HideIndicator: true, TestID: "tabs",
-		Style: core.Style{Height: core.Pt(32), FlexShrink: core.Shrink(0), Background: ui.ColorsOf(cx).Background()},
-		Children: []core.Node{
-			hStack(core.Style{Gap: 4, AlignItems: core.AlignCenter, Padding: core.Symmetric(0, 6)}, items),
-		},
-	}
-}
-
 // tabTitle names a tab: its chosen title, else the focused pane's agent.
 func tabTitle(store *herd.Store, t *herd.Tab) string {
 	if t.Title != "" {
@@ -368,11 +577,9 @@ func tabTitle(store *herd.Store, t *herd.Tab) string {
 	if _, p := herd.FindPane(t, t.Focus); p != nil && p.Address != "" {
 		return terminalName(store, p.Address)
 	}
-	if ps := herd.AllPanes(t); len(ps) > 0 {
-		for _, p := range ps {
-			if p.Address != "" {
-				return terminalName(store, p.Address)
-			}
+	for _, p := range herd.AllPanes(t) {
+		if p.Address != "" {
+			return terminalName(store, p.Address)
 		}
 	}
 	return "Tab"
@@ -382,5 +589,7 @@ func index2str(i int) string {
 	if i < 10 {
 		return string(rune('0' + i))
 	}
-	return strings.TrimSpace(strings.Join([]string{string(rune('0' + i/10)), string(rune('0' + i%10))}, ""))
+	return fmt.Sprintf("%d", i)
 }
+
+var _ = strings.TrimSpace

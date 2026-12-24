@@ -39,6 +39,16 @@ type TerminalGrid struct {
 	Theme func() string
 	// Family is the monospace family (registered font or fallback).
 	Family string
+	// Scale is the text size multiplier (nil means 1).
+	Scale func() float32
+}
+
+// gridMetrics returns the cell box and font sizes for a scale.
+func gridMetrics(scale float32) (cellWv, cellHv, fontSize, lineHeight float32) {
+	if scale <= 0 {
+		scale = 1
+	}
+	return 7.8 * scale, 17.0 * scale, 12 * scale, 17 * scale
 }
 
 // gridState is one pane's persistent state.
@@ -75,6 +85,15 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 	store := g.Store
 	address := g.Address
 	font := g.Family
+	scaleNow := func() float32 {
+		if g.Scale == nil {
+			return 1
+		}
+		if sc := g.Scale(); sc > 0 {
+			return sc
+		}
+		return 1
+	}
 	st := paneState(cx, address)
 	ref := st.ref
 	follow := st.follow
@@ -123,7 +142,8 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 			if !ref.HoldsFocus() {
 				ref.Focus()
 			}
-			store.GridSize(address, float32(b.Size.Width), float32(b.Size.Height))
+			cw, ch, _, _ := gridMetrics(scaleNow())
+			store.GridSize(address, float32(b.Size.Width), float32(b.Size.Height), cw, ch)
 		},
 		OnKeyDown: func(e core.KeyEvent) bool {
 			mods := term.Mods{Shift: e.Modifiers.Shift, Ctrl: e.Modifiers.Control, Alt: e.Modifiers.Alt}
@@ -196,7 +216,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 			if ev.PressedButton != core.MouseButtonLeft || !selStart.Get().Set {
 				return
 			}
-			selEnd.Set(cellAt(ev.Position))
+			selEnd.Set(cellAtScale(ev.Position, scaleNow()))
 		},
 		OnPressUp: func(ev core.PressEvent) {
 			if s, e := selStart.Get(), selEnd.Get(); s.Set && s == e {
@@ -258,6 +278,10 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 								if selActive {
 									s0, s1 = orderCells(s0, s1)
 								}
+								sc := scaleNow()
+								cw, ch, fs, lh := gridMetrics(sc)
+								_ = cw
+								_ = ch
 								rows := make([]core.Node, 0, screen.Rows+64)
 								hist := scrollbackTail(screen)
 								total := len(hist) + screen.Rows
@@ -289,7 +313,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 									if idx >= len(hist) {
 										visY = idx - len(hist)
 									}
-									rows = append(rows, rowNode(line, screen, visY, font, &th, sel))
+									rows = append(rows, rowNode(line, screen, visY, font, fs, lh, &th, sel))
 								}
 								return core.View{
 									Style: core.Style{Gap: 0, Background: core.RGB(th.Bg)},
@@ -298,12 +322,12 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 									OnPressDown: func(ev core.PressEvent) {
 										ref.Focus()
 										if ev.Clicks == 2 {
-											word := wordSelection(screen, hist, cellAt(ev.Position))
+											word := wordSelection(screen, hist, cellAtScale(ev.Position, sc))
 											selStart.Set(word[0])
 											selEnd.Set(word[1])
 											return
 										}
-										c := cellAt(ev.Position)
+										c := cellAtScale(ev.Position, sc)
 										selStart.Set(c)
 										selEnd.Set(c)
 									},
@@ -349,10 +373,16 @@ func scrollbackTail(screen *term.Screen) [][]term.Cell {
 	return hist
 }
 
-// cellAt maps a point in the content view to a content cell.
-func cellAt(p core.Point) cellPos {
-	x := int(float32(p.X) / cellW)
-	y := int(float32(p.Y) / cellH)
+// cellAt maps a point in the content view to a content cell at a scale.
+func cellAt(p core.Point, scale float32) cellPos {
+	return cellAtScale(p, scale)
+}
+
+// cellAtScale maps a point to a content cell at a given text scale.
+func cellAtScale(p core.Point, scale float32) cellPos {
+	cw, ch, _, _ := gridMetrics(scale)
+	x := int(float32(p.X) / cw)
+	y := int(float32(p.Y) / ch)
 	if x < 0 {
 		x = 0
 	}
@@ -446,13 +476,13 @@ func selectionText(screen *term.Screen, s, e cellPos) string {
 
 // rowNode draws one row of cells as a single monospace Text with spans.
 // y is the row in the visible grid, or -1 for a scrollback line.
-func rowNode(row []term.Cell, screen *term.Screen, y int, font string, th *TermTheme, sel *[2]int) core.Node {
+func rowNode(row []term.Cell, screen *term.Screen, y int, font string, fontSize, lineHeight float32, th *TermTheme, sel *[2]int) core.Node {
 	return core.Text{
 		Spans:         rowSpans(row, screen, y, th, sel),
 		NoFontScaling: true,
 		Style: core.Style{
-			FontFamily: font, FontSize: 12,
-			LineHeight: 17, LineHeightMultiple: 1,
+			FontFamily: font, FontSize: core.Points(fontSize),
+			LineHeight: core.Points(lineHeight), LineHeightMultiple: 1,
 			WhiteSpace: core.WhiteSpaceNoWrap,
 			Color:      core.RGB(th.Fg), Background: core.RGB(th.Bg),
 		},
