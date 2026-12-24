@@ -51,6 +51,110 @@ func (c Color) Resolve(palette *[16]uint32) uint32 {
 	return 0
 }
 
+// Mouse reporting: what a mouse event is, and the bytes a program that
+// asked for mouse reports receives.
+const (
+	MousePress   = iota // a button going down
+	MouseRelease        // a button coming up
+	MouseMove           // motion while a button is held (1002), or any (1003)
+)
+
+// Mouse buttons as xterm numbers; wheel buttons are MouseWheelUp and
+// MouseWheelDown.
+const (
+	MouseLeft      = 0
+	MouseMiddle    = 1
+	MouseRight     = 2
+	MouseWheelUp   = 64
+	MouseWheelDown = 65
+)
+
+// MouseOn reports whether the program asked for mouse reports.
+func (s *Screen) MouseOn() bool {
+	return s.MouseMode != 0 || s.MouseX10
+}
+
+// MouseReport encodes a mouse event at a screen cell (0-based) into the
+// bytes the program expects, in SGR (1006), urxvt (1015) or the original
+// X10 form. mods is the xterm modifier mask (shift 4, alt 8, ctrl 16).
+func (s *Screen) MouseReport(kind, button, col, row, mods int) []byte {
+	if !s.MouseOn() {
+		return nil
+	}
+	cb := button + mods
+	release := kind == MouseRelease && button <= 2
+	switch {
+	case kind == MouseMove:
+		// Motion: bit 32. A held button adds its number; none is 3 (35
+		// with no modifiers), as xterm's 1003 any-motion reports.
+		if button >= 0 && button <= 2 {
+			cb = button + 32 + mods
+		} else {
+			cb = 3 + 32 + mods
+		}
+	case (s.MouseMode == 1002 || s.MouseMode == 1003) && kind == MouseRelease:
+		cb = 3 // legacy release marker; SGR keeps the button below
+	}
+	legacyCB := cb
+	if kind == MouseRelease && s.MouseMode != 1002 && s.MouseMode != 1003 {
+		legacyCB = 3 // X10/urxvt release carries no button
+	}
+	x, y := col+1, row+1
+	if x < 1 {
+		x = 1
+	}
+	if y < 1 {
+		y = 1
+	}
+	switch {
+	case s.MouseSGR:
+		final := byte('M')
+		if release {
+			final = 'm'
+		}
+		// SGR keeps the button's number on release; motion carries bit 32
+		// like the other encodings.
+		scb := button + mods
+		if kind == MouseMove {
+			scb = cb
+		}
+		return []byte("\x1b[<" + itoaInt(scb) + ";" + itoaInt(x) + ";" + itoaInt(y) + string(final))
+	case s.MouseUrxvt:
+		return []byte("\x1b[" + itoaInt(legacyCB+32) + ";" + itoaInt(x) + ";" + itoaInt(y) + "M")
+	default: // X10
+		cx, cy := 32+x, 32+y
+		if cx > 255 {
+			cx = 255
+		}
+		if cy > 255 {
+			cy = 255
+		}
+		return []byte{0x1b, '[', 'M', byte(32 + legacyCB), byte(cx), byte(cy)}
+	}
+}
+
+func itoaInt(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}
+
 // IndexedRGB maps an indexed colour to its RGB, the 16 named ones from
 // palette when given.
 func IndexedRGB(n int, palette *[16]uint32) uint32 {
@@ -88,14 +192,27 @@ const (
 	Strike
 )
 
+// Underline styles an SGR 4:x names.
+const (
+	UnderlineNone uint8 = iota
+	UnderlineSingle
+	UnderlineDouble
+	UnderlineCurly
+	UnderlineDotted
+	UnderlineDashed
+)
+
 // Cell is one glyph of the grid.
 type Cell struct {
-	Rune        rune
-	Combining   []rune // zero-width marks printed after the glyph
-	Fg, Bg      Color
-	Attr        uint8
-	Width       uint8 // 1 or 2; 0 is the second half of a wide glyph
-	Placeholder bool
+	Rune           rune
+	Combining      []rune // zero-width marks printed after the glyph
+	Fg, Bg         Color
+	UnderlineColor Color // SGR 58; unset means the text's color
+	Attr           uint8 // Bold, Dim, Italic, Reverse, Strike; Underline means any underline
+	UnderlineStyle uint8 // UnderlineNone..UnderlineDashed
+	Link           int32 // 1-based index into Screen.Links (OSC 8), 0 for none
+	Width          uint8 // 1 or 2; 0 is the second half of a wide glyph
+	Placeholder    bool
 }
 
 // Text is the cell's glyph with its combining marks.
@@ -159,13 +276,28 @@ type Screen struct {
 	// Cwd is the working directory the program reported with OSC 7.
 	Cwd string
 	// Resume is the program's OSC 7577 resume command/marker, when it set one.
-	Resume  string
+	Resume string
+
+	// Links are the OSC 8 hyperlink targets; Cell.Link is 1-based into it.
+	Links   []string
+	curLink int32
+
+	// Mouse reporting modes (DECSET): 1000 clicks, 1002 drag, 1003 any
+	// motion; encoding SGR (1006), urxvt (1015) or X10 (9).
+	MouseMode      int
+	MouseSGR       bool
+	MouseUrxvt     bool
+	MouseX10       bool
+	FocusReporting bool
+
 	replies []byte
 }
 
 type attr struct {
-	fg, bg Color
-	flags  uint8
+	fg, bg  Color
+	ulStyle uint8
+	ulColor Color
+	flags   uint8
 }
 
 // NewScreen makes a cols by rows screen with a blank cursor.
@@ -344,7 +476,8 @@ func (s *Screen) put(r rune) {
 	if w == 2 && s.CursorX+1 < s.Cols {
 		s.clearCell(line, s.CursorX+1)
 	}
-	line[s.CursorX] = Cell{Rune: r, Width: uint8(w), Fg: s.attr.fg, Bg: s.attr.bg, Attr: s.attr.flags}
+	line[s.CursorX] = Cell{Rune: r, Width: uint8(w), Fg: s.attr.fg, Bg: s.attr.bg, Attr: s.attr.flags,
+		UnderlineStyle: s.attr.ulStyle, UnderlineColor: s.attr.ulColor, Link: s.curLink}
 	if w == 2 && s.CursorX+1 < s.Cols {
 		line[s.CursorX+1] = Cell{Rune: ' ', Width: 0, Placeholder: true, Bg: s.attr.bg}
 	}
@@ -681,6 +814,22 @@ func (p *Parser) oscDispatch() {
 		if r := strings.TrimSpace(sanitizeTitle(rest)); r != "" {
 			p.S.Resume = r
 		}
+	case "8":
+		// OSC 8: hyperlinks. "params;uri"; an empty uri ends the link.
+		_, uri, ok := strings.Cut(rest, ";")
+		if !ok {
+			return
+		}
+		uri = strings.TrimSpace(uri)
+		if uri == "" {
+			p.S.curLink = 0
+			return
+		}
+		if len(p.S.Links) > 4096 {
+			p.S.Links = p.S.Links[:0]
+		}
+		p.S.Links = append(p.S.Links, uri)
+		p.S.curLink = int32(len(p.S.Links))
 	case "52":
 		// clipboard: not wired
 	}
@@ -1095,6 +1244,23 @@ func (s *Screen) setModes(priv byte, ps []param, on bool) {
 				s.AutoWrap = on
 			case 2004:
 				s.BracketedPaste = on
+			case 1000, 1002, 1003:
+				if on {
+					s.MouseMode = n
+				} else if s.MouseMode == n {
+					s.MouseMode = 0
+				}
+			case 9:
+				s.MouseX10 = on
+				if !on && s.MouseMode == 0 {
+					s.MouseX10 = false
+				}
+			case 1006:
+				s.MouseSGR = on
+			case 1015:
+				s.MouseUrxvt = on
+			case 1004:
+				s.FocusReporting = on
 			case 1049, 1047, 47:
 				if on && !s.Alt {
 					s.mainLines, s.mainX, s.mainY = s.lines, s.CursorX, s.CursorY
@@ -1142,12 +1308,20 @@ func (s *Screen) sgr(ps []param) {
 		case n == 3:
 			s.attr.flags |= Italic
 		case n == 4:
-			// 4:0 off; 4:2 double, 4:3 curly, 4:4 dotted, 4:5 dashed all
-			// draw as an underline here.
-			if len(pr.sub) > 0 && pr.sub[0] == 0 {
+			// 4:0 off; 4:1 single, 4:2 double, 4:3 curly, 4:4 dotted, 4:5 dashed.
+			style := uint8(UnderlineSingle)
+			if len(pr.sub) > 0 {
+				style = uint8(clampSub(pr.sub[0]))
+			}
+			if style == 0 {
 				s.attr.flags &^= Underline
+				s.attr.ulStyle = UnderlineNone
 			} else {
+				if style > UnderlineDashed {
+					style = UnderlineSingle
+				}
 				s.attr.flags |= Underline
+				s.attr.ulStyle = style
 			}
 		case n == 7:
 			s.attr.flags |= Reverse
@@ -1155,12 +1329,15 @@ func (s *Screen) sgr(ps []param) {
 			s.attr.flags |= Strike
 		case n == 21:
 			s.attr.flags |= Underline
+			s.attr.ulStyle = UnderlineDouble
 		case n == 22:
 			s.attr.flags &^= Bold | Dim
 		case n == 23:
 			s.attr.flags &^= Italic
 		case n == 24:
 			s.attr.flags &^= Underline
+			s.attr.ulStyle = UnderlineNone
+			s.attr.ulColor = Color{}
 		case n == 27:
 			s.attr.flags &^= Reverse
 		case n == 29:
@@ -1177,6 +1354,30 @@ func (s *Screen) sgr(ps []param) {
 			setFg(Color{Kind: ColorANSI, Val: uint32(n - 90 + 8)})
 		case n >= 100 && n <= 107:
 			setBg(Color{Kind: ColorANSI, Val: uint32(n - 100 + 8)})
+		case n == 58 || n == 59:
+			// Underline colour: 58;5;n, 58;2;r;g;b and the colon forms.
+			if n == 59 {
+				s.attr.ulColor = Color{}
+				continue
+			}
+			if pr := ps[i]; len(pr.sub) > 0 {
+				if c, ok := sgrColorSub(pr.sub); ok {
+					s.attr.ulColor = c
+				}
+			} else if i+1 < len(ps) {
+				switch ps[i+1].main {
+				case 5:
+					if i+2 < len(ps) {
+						s.attr.ulColor = Color{Kind: ColorIndexed, Val: uint32(clamp8(ps[i+2].main))}
+					}
+					i += 2
+				case 2:
+					if i+4 < len(ps) {
+						s.attr.ulColor = Color{Kind: ColorRGB, Val: packRGB(ps[i+2].main, ps[i+3].main, ps[i+4].main)}
+					}
+					i += 4
+				}
+			}
 		case n == 38 || n == 48:
 			isFg := n == 38
 			var c Color
@@ -1221,6 +1422,37 @@ func (s *Screen) sgr(ps []param) {
 			}
 		}
 	}
+}
+
+// sgrColorSub decodes a colon colour selector tail: [5, n] or [2, ...r,g,b].
+func sgrColorSub(sub []int) (Color, bool) {
+	if len(sub) == 0 {
+		return Color{}, false
+	}
+	switch sub[0] {
+	case 5:
+		if len(sub) >= 2 {
+			return Color{Kind: ColorIndexed, Val: uint32(clamp8(sub[1]))}, true
+		}
+	case 2:
+		if len(sub) >= 5 {
+			// 2:cs:r:g:b (empty cs reads as -1).
+			vals := sub[len(sub)-3:]
+			return Color{Kind: ColorRGB, Val: packRGB(vals[0], vals[1], vals[2])}, true
+		}
+		if len(sub) == 4 {
+			vals := sub[1:]
+			return Color{Kind: ColorRGB, Val: packRGB(vals[0], vals[1], vals[2])}, true
+		}
+	}
+	return Color{}, false
+}
+
+func clampSub(n int) int {
+	if n < 0 {
+		return 0
+	}
+	return n
 }
 
 func packRGB(r, g, b int) uint32 {

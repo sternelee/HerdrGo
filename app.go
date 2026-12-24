@@ -72,6 +72,7 @@ func Root(cx *core.Scope) core.Node {
 	cellMul := core.NewSignal(cx, clampLook(saved.CellWidth, 0.8, 2.0))
 	lookLineH, lookCellW = lineMul, cellMul
 	peekTerminal = store.PeekOpen
+	openURL = func(uri string) { cx.OpenURL(uri, nil) }
 	cx.OnNotificationPress(func(id string) {
 		if rest, ok := strings.CutPrefix(id, "herdrgo:"); ok {
 			if i := strings.LastIndexByte(rest, ':'); i > 0 {

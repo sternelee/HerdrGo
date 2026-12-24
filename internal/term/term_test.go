@@ -267,3 +267,91 @@ func TestOSC7And7577(t *testing.T) {
 		t.Fatalf("resume %q", s.Resume)
 	}
 }
+
+func TestUnderlineStyleAndColor(t *testing.T) {
+	s := NewScreen(10, 2)
+	p := NewParser(s)
+	p.Feed([]byte("\x1b[4:3;58:5:196mA\x1b[4:0mB\x1b[21mC\x1b[24mD"))
+	row := s.Row(0)
+	if row[0].Attr&Underline == 0 || row[0].UnderlineStyle != UnderlineCurly {
+		t.Fatalf("curly underline %+v", row[0])
+	}
+	if row[0].UnderlineColor.Kind != ColorIndexed || row[0].UnderlineColor.Val != 196 {
+		t.Fatalf("underline colour %+v", row[0].UnderlineColor)
+	}
+	if row[1].Attr&Underline != 0 {
+		t.Fatalf("4:0 left underline %+v", row[1])
+	}
+	if row[2].UnderlineStyle != UnderlineDouble {
+		t.Fatalf("21 should be double underline: %+v", row[2])
+	}
+	if row[3].Attr&Underline != 0 || row[3].UnderlineColor.IsSet() {
+		t.Fatalf("24 should clear underline and its colour: %+v", row[3])
+	}
+	// Semicolon form 58;2;r;g;b.
+	s2 := NewScreen(5, 1)
+	p2 := NewParser(s2)
+	p2.Feed([]byte("\x1b[4;58;2;1;2;3mZ"))
+	c := s2.Row(0)[0]
+	if c.UnderlineColor.Kind != ColorRGB || c.UnderlineColor.Val != 0x010203 {
+		t.Fatalf("semicolon underline rgb %+v", c.UnderlineColor)
+	}
+}
+
+func TestOSC8Links(t *testing.T) {
+	s := NewScreen(20, 1)
+	p := NewParser(s)
+	p.Feed([]byte("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ done"))
+	row := s.Row(0)
+	if len(s.Links) != 1 || s.Links[0] != "https://example.com" {
+		t.Fatalf("links %v", s.Links)
+	}
+	if row[0].Link != 1 || row[3].Link != 1 {
+		t.Fatalf("cells not linked: %+v %+v", row[0], row[3])
+	}
+	if row[5].Link != 0 {
+		t.Fatalf("after reset still linked: %+v", row[5])
+	}
+}
+
+func TestMouseModesAndReports(t *testing.T) {
+	s := NewScreen(20, 5)
+	p := NewParser(s)
+	if s.MouseOn() {
+		t.Fatal("mouse on by default")
+	}
+	p.Feed([]byte("\x1b[?1000h\x1b[?1006h\x1b[?1004h"))
+	if !s.MouseOn() || !s.MouseSGR || !s.FocusReporting {
+		t.Fatalf("modes: on=%v sgr=%v focus=%v", s.MouseOn(), s.MouseSGR, s.FocusReporting)
+	}
+	// SGR press, release (m), wheel, modifiers.
+	if got := string(s.MouseReport(MousePress, MouseLeft, 0, 0, 0)); got != "\x1b[<0;1;1M" {
+		t.Fatalf("press %q", got)
+	}
+	if got := string(s.MouseReport(MouseRelease, MouseLeft, 2, 3, 0)); got != "\x1b[<0;3;4m" {
+		t.Fatalf("release %q", got)
+	}
+	if got := string(s.MouseReport(MousePress, MouseWheelDown, 4, 1, 4)); got != "\x1b[<69;5;2M" {
+		t.Fatalf("wheel+shift %q", got)
+	}
+	// Drag mode reports motion with the button held (bit 32).
+	p.Feed([]byte("\x1b[?1002h"))
+	s.MouseMode = 1002
+	if got := string(s.MouseReport(MouseMove, MouseLeft, 1, 1, 0)); got != "\x1b[<32;2;2M" {
+		t.Fatalf("drag move %q", got)
+	}
+	// Legacy X10: ESC [ M + three bytes.
+	s2 := NewScreen(10, 4)
+	NewParser(s2).Feed([]byte("\x1b[?1000h"))
+	if got := s2.MouseReport(MousePress, MouseLeft, 0, 0, 0); string(got) != "\x1b[M\x20\x21\x21" {
+		t.Fatalf("x10 press %q", got)
+	}
+	if got := s2.MouseReport(MouseRelease, MouseLeft, 0, 0, 0); string(got) != "\x1b[M\x23\x21\x21" {
+		t.Fatalf("x10 release %q", got)
+	}
+	// Modes off again.
+	p.Feed([]byte("\x1b[?1000l\x1b[?1002l"))
+	if s.MouseOn() {
+		t.Fatal("mouse still on")
+	}
+}

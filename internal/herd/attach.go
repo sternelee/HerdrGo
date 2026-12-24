@@ -221,6 +221,21 @@ func (s *Store) GridInput(address, key string, mods term.Mods) {
 	}
 }
 
+// GridWrite sends raw bytes to an attached program: mouse and focus
+// reports, or anything a terminal answers with.
+func (s *Store) GridWrite(address string, data []byte) {
+	att := s.atts[address]
+	if att == nil || len(data) == 0 {
+		return
+	}
+	att.mu.Lock()
+	ch, stream := att.channel, att.stream
+	att.mu.Unlock()
+	if ch != 0 && stream != nil {
+		stream.Write(ch, data)
+	}
+}
+
 // GridPaste sends text to an attached program, bracketed when it asked.
 func (s *Store) GridPaste(address, text string) {
 	att := s.atts[address]

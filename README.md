@@ -40,9 +40,16 @@ machines, agents and conversations — to the phone in your pocket.
   combining marks, UTF-8, wide characters, insert/origin mode, tab stops)
   drawn in the bundled **JetBrains Mono** with per-cell colours from a
   **theme** (Auto, Ink, Paper, Solarized Dark/Light, Nord, Dracula) and
-  scrollback you can wheel or PageUp/PageDown through. Mouse drag selects
-  text, double-click selects a word, Cmd/Ctrl+Shift+C copies and V pastes
-  (bracketed when the program asked), Esc clears the selection. Programs
+  scrollback you can wheel or PageUp/PageDown through. Bold brightens the
+  named colours; dim, italic, strikethrough, single/double/curly/dotted/
+  dashed underlines with their own colour (SGR 58) and OSC 8 hyperlinks
+  (click to open) all render; the cursor is an absolute overlay drawn as a
+  block, bar or underline (DECSCUSR). Mouse reporting (1000/1002/1003,
+  SGR 1006, urxvt 1015, X10), the wheel and focus reporting (?1004) go to
+  programs that ask (vim, tmux, lazygit…); hold Shift to select text
+  instead. Mouse drag selects text, double-click selects a word,
+  Cmd/Ctrl+Shift+C copies and V pastes (bracketed when the program asked),
+  Esc clears the selection. Programs
   are named and glyphed from their process (`Claude Code`, `Codex`,
   `Shell`, `lazygit`, `SSH`…). A dropped attach reconnects by itself.
 - **Conversation** — or the same screen as a transcript: your `❯` lines,

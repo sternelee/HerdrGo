@@ -57,6 +57,21 @@ func lookMul(sig *core.Signal[float32]) float32 {
 	return 1
 }
 
+// modsMask is the xterm mouse modifier mask: shift 4, alt 8, ctrl 16.
+func modsMask(m core.Modifiers) int {
+	mask := 0
+	if m.Shift {
+		mask |= 4
+	}
+	if m.Alt {
+		mask |= 8
+	}
+	if m.Control {
+		mask |= 16
+	}
+	return mask
+}
+
 // gridMetrics returns the cell box and font sizes for a scale, applying
 // the Look line-height and cell-width multipliers.
 func gridMetrics(scale float32) (cellWv, cellHv, fontSize, lineHeight float32) {
@@ -74,6 +89,12 @@ type gridState struct {
 	selStart *core.Signal[cellPos]
 	selEnd   *core.Signal[cellPos]
 	ref      *core.Ref
+
+	// Mouse reporting state: the button held for a press we sent, and the
+	// last cell reported for motion, so a drag does not repeat.
+	mouseDown bool
+	mouseBtn  int
+	mouseLast cellPos
 }
 
 var gridStates = map[string]*gridState{}
@@ -235,7 +256,38 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 			return true
 		},
 		OnPress: func(core.PressEvent) { ref.Focus() },
+		OnFocus: func() {
+			if scr := store.GridScreen(address); scr != nil && scr.FocusReporting {
+				store.GridWrite(address, []byte("\x1b[I"))
+			}
+		},
+		OnBlur: func() {
+			if scr := store.GridScreen(address); scr != nil && scr.FocusReporting {
+				store.GridWrite(address, []byte("\x1b[O"))
+			}
+		},
 		OnMouseMove: func(ev core.MouseEvent) {
+			scr := store.GridScreen(address)
+			if scr != nil && scr.MouseOn() {
+				// Drag (1002 with a button held) and any-motion (1003).
+				reporting := scr.MouseMode == 1003 || (scr.MouseMode == 1002 && st.mouseDown)
+				if !reporting {
+					return
+				}
+				sc := scaleNow()
+				c := cellAtScale(ev.Position, sc)
+				if c == st.mouseLast {
+					return
+				}
+				st.mouseLast = c
+				histNow := scrollbackTail(scr)
+				btn := -1 // no button: 1003 hover motion
+				if st.mouseDown {
+					btn = st.mouseBtn
+				}
+				store.GridWrite(address, scr.MouseReport(term.MouseMove, btn, c.X, c.Y-len(histNow), modsMask(ev.Modifiers)))
+				return
+			}
 			if ev.PressedButton != core.MouseButtonLeft || !selStart.Get().Set {
 				return
 			}
@@ -342,12 +394,62 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 									}
 									rows = append(rows, rowNode(line, screen, visY, font, fs, lh, &th, sel, links))
 								}
+								children := append([]core.Node{}, rows...)
+								// The cursor is drawn over the grid as an absolute
+								// layer: a translucent block, a bottom bar or a
+								// thin left bar, in the theme's cursor colour.
+								if screen.CursorVisible {
+									ox := float32(screen.CursorX) * cw
+									oy := float32(len(hist)+screen.CursorY) * ch
+									w := cw
+									if row := screen.Row(screen.CursorY); row != nil && screen.CursorX < len(row) && row[screen.CursorX].Width == 2 {
+										w = cw * 2
+									}
+									var cur core.Node
+									switch screen.CursorStyle {
+									case term.CursorUnderline:
+										cur = core.View{TestID: "term-cursor", Style: core.Style{Position: core.Absolute, Left: core.Pt(core.Points(ox)), Top: core.Pt(core.Points(oy + ch - 2)),
+											Width: core.Pt(core.Points(w)), Height: core.Pt(2), Background: core.RGB(th.Cursor)}, PointerEvents: core.PointerEventsNone}
+									case term.CursorBar:
+										cur = core.View{TestID: "term-cursor", Style: core.Style{Position: core.Absolute, Left: core.Pt(core.Points(ox)), Top: core.Pt(core.Points(oy)),
+											Width: core.Pt(2), Height: core.Pt(core.Points(ch)), Background: core.RGB(th.Cursor)}, PointerEvents: core.PointerEventsNone}
+									default:
+										cur = core.View{TestID: "term-cursor", Style: core.Style{Position: core.Absolute, Left: core.Pt(core.Points(ox)), Top: core.Pt(core.Points(oy)),
+											Width: core.Pt(core.Points(w)), Height: core.Pt(core.Points(ch)), Background: core.RGBA(th.Cursor, 0.5)}, PointerEvents: core.PointerEventsNone}
+									}
+									children = append(children, cur)
+								}
+								// A fresh handler context per paint: the screen,
+								// scrollback and metrics as they are now.
+								mouseCell := func(p core.Point) (int, int) {
+									scr := store.GridScreen(address)
+									if scr == nil {
+										return 0, 0
+									}
+									c := cellAtScale(p, sc)
+									return c.X, c.Y - len(scrollbackTail(scr))
+								}
+								handlePress := func(ev core.PressEvent, button int) bool {
+									scr := store.GridScreen(address)
+									if scr == nil || !scr.MouseOn() || ev.Modifiers.Shift {
+										return false
+									}
+									col, row := mouseCell(ev.Position)
+									st.mouseDown = true
+									st.mouseBtn = button
+									st.mouseLast = cellAtScale(ev.Position, sc)
+									store.GridWrite(address, scr.MouseReport(term.MousePress, button, col, row, modsMask(ev.Modifiers)))
+									return true
+								}
 								return core.View{
 									Style: core.Style{Gap: 0, Background: core.RGB(th.Bg)},
 									// Pointer events on the content: positions are
 									// cell coordinates through scrollback + screen.
 									OnPressDown: func(ev core.PressEvent) {
 										ref.Focus()
+										if handlePress(ev, term.MouseLeft) {
+											return
+										}
 										if ev.Clicks == 2 {
 											word := wordSelection(screen, hist, cellAtScale(ev.Position, sc))
 											selStart.Set(word[0])
@@ -358,13 +460,62 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 										selStart.Set(c)
 										selEnd.Set(c)
 									},
-									OnPressUp: func(core.PressEvent) {
+									OnPressUp: func(ev core.PressEvent) {
+										if st.mouseDown {
+											if scr := store.GridScreen(address); scr != nil && scr.MouseOn() {
+												col, row := mouseCell(ev.Position)
+												store.GridWrite(address, scr.MouseReport(term.MouseRelease, st.mouseBtn, col, row, modsMask(ev.Modifiers)))
+											}
+											st.mouseDown = false
+											return
+										}
 										if s, e := selStart.Get(), selEnd.Get(); s.Set && s == e {
 											selStart.Set(cellPos{})
 											selEnd.Set(cellPos{})
 										}
 									},
-									Children: rows,
+									// Right and middle buttons report as presses of
+									// their own numbers; left is OnPressDown's.
+									OnMouseDown: func(ev core.MouseButtonEvent) {
+										button := -1
+										switch ev.Button {
+										case core.MouseButtonMiddle:
+											button = term.MouseMiddle
+										case core.MouseButtonRight:
+											button = term.MouseRight
+										}
+										if button < 0 {
+											return
+										}
+										scr := store.GridScreen(address)
+										if scr == nil || !scr.MouseOn() || ev.Modifiers.Shift {
+											return
+										}
+										// mouseCell takes a Point; MouseButtonEvent
+										// reports in the same view coordinates.
+										c := cellAtScale(ev.Position, sc)
+										row := c.Y - len(scrollbackTail(scr))
+										mods := modsMask(ev.Modifiers)
+										store.GridWrite(address, scr.MouseReport(term.MousePress, button, c.X, row, mods))
+										store.GridWrite(address, scr.MouseReport(term.MouseRelease, button, c.X, row, mods))
+									},
+									// The wheel goes to the program when it asked for
+									// mouse reports; otherwise the scroll view keeps
+									// it for the scrollback.
+									OnWheel: func(ev core.WheelEvent) {
+										scr := store.GridScreen(address)
+										if scr == nil || !scr.MouseOn() || ev.Delta.Y == 0 {
+											return
+										}
+										c := cellAtScale(ev.Position, sc)
+										row := c.Y - len(scrollbackTail(scr))
+										btn := term.MouseWheelUp
+										if ev.Delta.Y > 0 {
+											btn = term.MouseWheelDown
+										}
+										store.GridWrite(address, scr.MouseReport(term.MousePress, btn, c.X, row, modsMask(ev.Modifiers)))
+									},
+									Children: children,
 								}
 							}),
 						},
@@ -519,15 +670,20 @@ func rowNode(row []term.Cell, screen *term.Screen, y int, font string, fontSize,
 
 // runStyle is the style key a run is grouped by.
 type runStyle struct {
-	fg, bg    uint32
-	bold      bool
-	italic    bool
-	underline bool
-	cursorBar bool
+	fg, bg     uint32
+	bold       bool
+	italic     bool
+	dim        bool
+	strike     bool
+	underline  uint8 // term.UnderlineNone..Dashed
+	ulColor    uint32
+	ulColorSet bool
+	link       string
 }
 
-// rowSpans groups a row's cells into styled runs, resolves their colours
-// through the theme and draws the cursor and selection.
+// rowSpans groups a row's cells into styled runs: colours resolved through
+// the theme, attributes (bold, dim, italic, underline styles with their
+// own colour, strikethrough), selection and OSC 8 links.
 func rowSpans(row []term.Cell, screen *term.Screen, y int, th *TermTheme, sel *[2]int) []core.Span {
 	var spans []core.Span
 	var cur strings.Builder
@@ -543,14 +699,32 @@ func rowSpans(row []term.Cell, screen *term.Screen, y int, th *TermTheme, sel *[
 		if curKey.italic {
 			st.FontStyle = core.FontStyleItalic
 		}
-		if curKey.underline {
-			st.TextDecoration = core.TextDecorationUnderline
+		if curKey.dim {
+			st.Opacity = core.Alpha(0.6)
 		}
-		if curKey.cursorBar {
-			// A thin bar reads as an underline here.
-			st.TextDecoration = core.TextDecorationUnderline
+		dec := core.TextDecoration(0)
+		if curKey.underline != term.UnderlineNone {
+			dec |= core.TextDecorationUnderline
+			st.TextDecorationStyle = decorationStyle(curKey.underline)
 		}
-		spans = append(spans, core.Span{Content: cur.String(), Style: st})
+		if curKey.strike {
+			dec |= core.TextDecorationLineThrough
+		}
+		if curKey.link != "" && curKey.underline == term.UnderlineNone {
+			dec |= core.TextDecorationUnderline
+		}
+		if dec != 0 {
+			st.TextDecoration = dec
+		}
+		if curKey.ulColorSet {
+			st.TextDecorationColor = core.RGB(curKey.ulColor)
+		}
+		var onPress func(core.PressEvent)
+		if curKey.link != "" {
+			uri := curKey.link
+			onPress = func(core.PressEvent) { openURL(uri) }
+		}
+		spans = append(spans, core.Span{Content: cur.String(), Style: st, OnPress: onPress})
 		cur.Reset()
 	}
 	pal := &th.ANSI
@@ -560,7 +734,12 @@ func rowSpans(row []term.Cell, screen *term.Screen, y int, th *TermTheme, sel *[
 		}
 		fg, bg := th.Fg, th.Bg
 		if cell.Fg.IsSet() {
-			fg = cell.Fg.Resolve(pal)
+			// Bold brightens the 8 named colours, as terminals do.
+			if cell.Attr&term.Bold != 0 && cell.Fg.Kind == term.ColorANSI && cell.Fg.Val < 8 {
+				fg = term.Color{Kind: term.ColorANSI, Val: cell.Fg.Val + 8}.Resolve(pal)
+			} else {
+				fg = cell.Fg.Resolve(pal)
+			}
 		}
 		if cell.Bg.IsSet() {
 			bg = cell.Bg.Resolve(pal)
@@ -571,21 +750,24 @@ func rowSpans(row []term.Cell, screen *term.Screen, y int, th *TermTheme, sel *[
 		if sel != nil && x >= sel[0] && x <= sel[1] {
 			bg = th.Selection
 		}
+		under := cell.UnderlineStyle
+		if cell.Attr&term.Underline != 0 && under == term.UnderlineNone {
+			under = term.UnderlineSingle
+		}
 		key := runStyle{
 			fg: fg, bg: bg,
 			bold:      cell.Attr&term.Bold != 0,
 			italic:    cell.Attr&term.Italic != 0,
-			underline: cell.Attr&term.Underline != 0,
+			dim:       cell.Attr&term.Dim != 0,
+			strike:    cell.Attr&term.Strike != 0,
+			underline: under,
 		}
-		if y >= 0 && screen.CursorVisible && y == screen.CursorY && x == screen.CursorX {
-			switch screen.CursorStyle {
-			case term.CursorUnderline:
-				key.underline = true
-			case term.CursorBar:
-				key.cursorBar = true
-			default: // block: the cell's colours swap
-				bg, fg = fg, th.Bg
-			}
+		if cell.UnderlineColor.IsSet() {
+			key.ulColorSet = true
+			key.ulColor = cell.UnderlineColor.Resolve(pal)
+		}
+		if cell.Link > 0 && int(cell.Link) <= len(screen.Links) {
+			key.link = screen.Links[cell.Link-1]
 		}
 		ch := cell.Text()
 		if cur.Len() > 0 && key != curKey {
@@ -599,6 +781,21 @@ func rowSpans(row []term.Cell, screen *term.Screen, y int, th *TermTheme, sel *[
 		return []core.Span{{Content: " ", Style: core.Style{Color: core.RGB(th.Fg), Background: core.RGB(th.Bg)}}}
 	}
 	return spans
+}
+
+// decorationStyle maps an underline style to NSGo's decoration style.
+func decorationStyle(u uint8) core.TextDecorationStyle {
+	switch u {
+	case term.UnderlineDouble:
+		return core.DecorationDouble
+	case term.UnderlineCurly:
+		return core.DecorationWavy
+	case term.UnderlineDotted:
+		return core.DecorationDotted
+	case term.UnderlineDashed:
+		return core.DecorationDashed
+	}
+	return core.DecorationSolid
 }
 
 // addressResolver maps the tokens a row may print to the live terminal
@@ -722,6 +919,9 @@ func linkAddresses(spans []core.Span, links map[string]string) []core.Span {
 // peekTerminal opens an address in the peek overlay; the app wires the
 // current store in Root.
 var peekTerminal = func(address string) {}
+
+// openURL opens an OSC 8 link's target; the app wires the scope in Root.
+var openURL = func(uri string) {}
 
 // monoFont is the platform's monospace family: the embedded font when it
 // registered, else the system's.
