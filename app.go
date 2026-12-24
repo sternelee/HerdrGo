@@ -1,0 +1,387 @@
+// Command HerdrGo is the Herdr desktop client, in NSGo: machines and
+// agents in a sidebar, one agent's conversation beside it.
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"sternelee/herdr-go/internal/herd"
+
+	"github.com/nsgo-dev/nsgo"
+	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/icons/lucide"
+	"github.com/nsgo-dev/nsgo/ui"
+)
+
+// Root is the app's first screen.
+func Root(cx *core.Scope) core.Node {
+	store := herd.NewStore(cx)
+	store.Connect()
+	go startRemote()
+	draft := core.NewSignal(cx, "")
+	if cx.Env().Idiom() == core.IdiomWatch {
+		return watchRoot(cx, store, draft)
+	}
+	sidebarOpen := core.NewSignal(cx, true)
+	return ui.SidebarShell{
+		Sidebar: []core.Node{agentsSidebar(cx, store)},
+		Open:    sidebarOpen.Get,
+		OnOpenChange: func(open bool) {
+			sidebarOpen.Set(open)
+		},
+		ToggleLabel: "Machines and agents",
+		Header: []core.Node{
+			headerRow(cx, store, draft),
+		},
+		Content: []core.Node{
+			mainPane(cx, store, draft),
+		},
+	}
+}
+
+// watchRoot is the round-screen version: one agent at a time, its
+// transcript, a compact composer.
+func watchRoot(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) core.Node {
+	c := ui.ColorsOf(cx)
+	return core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(8), Gap: 6,
+		PaddingEnv: core.EnvAll(core.EnvSafeArea)}, Children: []core.Node{
+		core.Text{
+			ContentFunc: func() string { return openName(store) },
+			Style:       core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: c.Text()},
+			TestID:      "open-name",
+		},
+		core.Scroll{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
+			core.View{Style: core.Style{Gap: 4}, Children: transcriptRows(cx, store)},
+		}},
+		composer(cx, store, draft),
+	}}
+}
+
+// transcriptRows builds the transcript's rows as plain children, for the
+// small screens where a recycled list is overkill.
+func transcriptRows(cx *core.Scope, store *herd.Store) []core.Node {
+	blocks := store.Blocks.Get()
+	nodes := make([]core.Node, 0, len(blocks))
+	for i, b := range blocks {
+		nodes = append(nodes, blockRow(cx, b, i))
+	}
+	return nodes
+}
+
+// agentsSidebar is the machines and agents list.
+func agentsSidebar(cx *core.Scope, store *herd.Store) core.Node {
+	return ui.Sidebar{
+		SectionsFunc: func() []ui.SidebarSection { return sections(cx, store) },
+		Selected: func() string {
+			if addr := store.Selected.Get(); addr != "" {
+				return "agent:" + addr
+			}
+			return ""
+		},
+		OnSelect: func(id string) {
+			if after, ok := strings.CutPrefix(id, "agent:"); ok {
+				store.Select(after)
+			}
+		},
+		TestID: "agents",
+	}
+}
+
+func sections(cx *core.Scope, store *herd.Store) []ui.SidebarSection {
+	machines := store.Machines.Get()
+	terminals := store.Terminals.Get()
+
+	var machineItems []ui.SidebarItem
+	for _, m := range machines {
+		name := m.Name
+		if name == "" {
+			name = m.Target
+		}
+		machineItems = append(machineItems, ui.SidebarItem{
+			ID:               "machine:" + name,
+			Text:             name,
+			Icon:             lucide.Monitor,
+			Subtitle:         machineNote(m),
+			Dimmed:           func() bool { return !m.Connected() },
+			SubtitleIconTint: func() core.Color { return machineColor(cx, m) },
+		})
+	}
+	var machineSection ui.SidebarSection
+	if len(machineItems) > 0 {
+		machineSection = ui.SidebarSection{Title: "MACHINES", Items: machineItems}
+	}
+
+	// Agents grouped by the folder they run in, the blocked ones counted.
+	bySpace := map[string][]herd.Terminal{}
+	var order []string
+	for _, t := range terminals {
+		space := t.Workspace()
+		if _, ok := bySpace[space]; !ok {
+			order = append(order, space)
+		}
+		bySpace[space] = append(bySpace[space], t)
+	}
+	var agentSections []ui.SidebarSection
+	if machineSection.Title != "" {
+		agentSections = append(agentSections, machineSection)
+	}
+	for _, space := range order {
+		var items []ui.SidebarItem
+		for _, t := range bySpace[space] {
+			addr := t.Address
+			items = append(items, ui.SidebarItem{
+				ID:               "agent:" + addr,
+				TextFunc:         func() string { return terminalName(store, addr) },
+				SubtitleFunc:     func() string { return terminalStatus(store, addr) },
+				SubtitleIcon:     lucide.Bot,
+				SubtitleIconTint: func() core.Color { return statusColor(cx, store, addr) },
+				TestID:           "agent-" + addr,
+			})
+		}
+		blocked := 0
+		for _, t := range bySpace[space] {
+			if t.Word() == "blocked" {
+				blocked++
+			}
+		}
+		sec := ui.SidebarSection{Title: space, Items: items}
+		if blocked > 0 {
+			sec.Trailing = core.Text{
+				ContentFunc: func() string { return fmt.Sprintf("%d", blockedCount(store, space)) },
+				Style:       core.Style{FontSize: 11, Color: statusColorOf(cx, "blocked")},
+			}
+		}
+		agentSections = append(agentSections, sec)
+	}
+	return agentSections
+}
+
+func blockedCount(store *herd.Store, space string) int {
+	n := 0
+	for _, t := range store.Terminals.Get() {
+		if t.Workspace() == space && t.Word() == "blocked" {
+			n++
+		}
+	}
+	return n
+}
+
+func machineNote(m herd.Machine) string {
+	switch m.State {
+	case "connected":
+		return m.Version
+	case "needs_login":
+		return "needs login"
+	case "unreachable":
+		if m.Why != "" {
+			return m.Why
+		}
+		return "unreachable"
+	}
+	return "connecting"
+}
+
+func machineColor(cx *core.Scope, m herd.Machine) core.Color {
+	switch m.State {
+	case "connected":
+		return statusColorOf(cx, "done")
+	case "unreachable":
+		return statusColorOf(cx, "idle")
+	}
+	return statusColorOf(cx, "working")
+}
+
+func terminalName(store *herd.Store, addr string) string {
+	for _, t := range store.Terminals.Get() {
+		if t.Address == addr {
+			return t.DisplayName()
+		}
+	}
+	return addr
+}
+
+func terminalStatus(store *herd.Store, addr string) string {
+	for _, t := range store.Terminals.Get() {
+		if t.Address == addr {
+			s := t.Word()
+			if s == "" {
+				return t.State
+			}
+			if t.Status != nil && t.Status.Title != "" {
+				return t.Status.Title
+			}
+			return s
+		}
+	}
+	return ""
+}
+
+func statusColor(cx *core.Scope, store *herd.Store, addr string) core.Color {
+	for _, t := range store.Terminals.Get() {
+		if t.Address == addr {
+			return statusColorOf(cx, t.Word())
+		}
+	}
+	return statusColorOf(cx, "")
+}
+
+// statusColorOf turns a program's word into a colour: blocked red,
+// working amber, done green, the rest muted.
+func statusColorOf(cx *core.Scope, word string) core.Color {
+	c := ui.ColorsOf(cx)
+	switch word {
+	case "blocked", "error":
+		return c.Danger()
+	case "working":
+		return c.Warn()
+	case "done":
+		return c.Up()
+	}
+	return c.Muted()
+}
+
+// headerRow names the open agent and keeps the sidebar toggle.
+func headerRow(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) core.Node {
+	_ = draft
+	return hStack(core.Style{Gap: 12, AlignItems: core.AlignCenter, FlexGrow: 1}, []core.Node{
+		core.Text{
+			ContentFunc: func() string { return openName(store) },
+			Style:       core.Style{FontSize: 17, FontWeight: core.FontWeightSemibold, FlexGrow: 1},
+			TestID:      "open-name",
+		},
+		ui.Button{
+			Text:    "New",
+			Icon:    lucide.Plus,
+			OnPress: func() { store.NewAgent("shell", "") },
+		},
+	})
+}
+
+func openName(store *herd.Store) string {
+	addr := store.Selected.Get()
+	if addr == "" {
+		return "Herdr"
+	}
+	return terminalName(store, addr) + "  ·  " + terminalStatus(store, addr)
+}
+
+// mainPane is the open agent's conversation over the composer.
+func mainPane(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) core.Node {
+	return core.View{Style: core.Style{FlexGrow: 1, Direction: core.Row}, Children: []core.Node{
+		core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(12), Gap: 8}, Children: []core.Node{
+			transcript(cx, store),
+			composer(cx, store, draft),
+		}},
+	}}
+}
+
+// transcript is the open agent's screen as a conversation.
+func transcript(cx *core.Scope, store *herd.Store) core.Node {
+	return core.List{
+		Count: func() int { return len(store.Blocks.Get()) },
+		Key: func(i int) any {
+			blocks := store.Blocks.Get()
+			if i < len(blocks) {
+				return store.Age.Get()*1000 + i
+			}
+			return i
+		},
+		EstimatedSize: 44,
+		Row: func(cx *core.Scope, row core.ListRow) core.Node {
+			blocks := store.Blocks.Get()
+			if row.Index() >= len(blocks) {
+				return core.View{}
+			}
+			return blockRow(cx, blocks[row.Index()], row.Index())
+		},
+		TestID: "transcript",
+	}
+}
+
+// blockRow draws one block: the user's line right-aligned, prose plain,
+// tool calls with their output in an inset, code in a dark card.
+func blockRow(cx *core.Scope, b herd.Block, i int) core.Node {
+	c := ui.ColorsOf(cx)
+	switch b.Kind {
+	case herd.User:
+		return core.View{Style: core.Style{AlignSelf: core.AlignEnd, Background: c.AccentFill(),
+			CornerRadius: 12, Padding: core.Symmetric(8, 12), MaxWidth: core.Pct(80)}, Children: []core.Node{
+			core.Text{Content: b.Text, Style: core.Style{Color: c.OnAccent()}, TestID: fmt.Sprintf("msg-%d", i)},
+		}}
+	case herd.Tool:
+		var children []core.Node
+		children = append(children, core.Text{Content: b.Text, Style: core.Style{FontSize: 13, Color: c.Text()}})
+		for _, line := range b.Lines {
+			children = append(children, core.Text{Content: line, Style: core.Style{FontSize: 12, Color: c.Muted()}})
+		}
+		return core.View{Style: core.Style{Background: c.Inset(), CornerRadius: 8,
+			Padding: core.All(10), Gap: 4, MaxWidth: core.Pct(90)}, Children: children}
+	case herd.Code:
+		return core.View{Style: core.Style{Background: c.Code(), CornerRadius: 8,
+			Padding: core.All(10), MaxWidth: core.Pct(90)}, Children: []core.Node{
+			core.Text{Content: b.Text, Style: core.Style{FontSize: 12, Color: c.Text(), FontFamily: "JetBrains Mono"}},
+		}}
+	default: // Prose and ToolOut
+		text := b.Text
+		if text == "" {
+			text = joinLines(b.Lines)
+		}
+		return core.Text{Content: text, Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1),
+			Color: c.Text(), FontSize: 14}, TestID: fmt.Sprintf("msg-%d", i)}
+	}
+}
+
+func joinLines(lines []string) string {
+	out := ""
+	for i, l := range lines {
+		if i > 0 {
+			out += "\n"
+		}
+		out += l
+	}
+	return out
+}
+
+// composer sends the draft to the open agent; a leading / is a command.
+func composer(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) core.Node {
+	send := func() {
+		text := draft.Get()
+		draft.Set("")
+		store.Send(text)
+	}
+	return hStack(core.Style{Gap: 8, AlignItems: core.AlignEnd,
+		PaddingEnv: core.EnvEdges{Bottom: core.EnvKeyboard}}, []core.Node{
+		ui.Input{
+			Value:       draft.Get,
+			OnChange:    draft.Set,
+			OnSubmit:    func(string) { send() },
+			Placeholder: "Message the agent, or / for commands",
+			TestID:      "composer",
+			Style:       core.Style{FlexGrow: 1},
+		},
+		ui.Button{
+			Text:     "Send",
+			Icon:     lucide.Send,
+			OnPress:  send,
+			TestID:   "send",
+			Disabled: func() bool { return store.Selected.Get() == "" },
+		},
+		ui.Button{
+			Text:     "Stop",
+			Icon:     lucide.Square,
+			Variant:  ui.ButtonDanger,
+			OnPress:  func() { store.Stop(store.Selected.Get()) },
+			TestID:   "stop",
+			Disabled: func() bool { return store.Selected.Get() == "" },
+		},
+	})
+}
+
+// hStack is a row of children with a gap, in a column by default.
+func hStack(style core.Style, children []core.Node) core.Node {
+	style.Direction = core.Row
+	return core.View{Style: style, Children: children}
+}
+
+func main() { nsgo.Run(Root) }
