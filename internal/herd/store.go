@@ -47,8 +47,19 @@ type Store struct {
 	// Age is a monotonically growing revision of the transcript, so rows
 	// can key on it.
 	Age *core.Signal[int]
+	// Grid is true when the open agent shows as a terminal grid rather
+	// than as a transcript.
+	Grid *core.Signal[bool]
+	// GridRev bumps whenever the grid changes.
+	GridRev *core.Signal[int]
+
+	// Grid is the attached terminal's screen; only touched on the engine
+	// goroutine, and the grid's revision via GridRev.
+	// (Screen reads happen on the engine goroutine too: GridRev bumps are
+	// posted there and the render reads Screen after bumping.)
 
 	client *hc.Client
+	att    *attachState
 
 	mu       sync.Mutex
 	demo     bool
@@ -57,6 +68,10 @@ type Store struct {
 	pollMu  sync.Mutex
 	polling string
 	cancel  chan struct{}
+
+	// The grid's box, in cols and rows, kept across selections.
+	gridCols, gridRows int
+	gridTouched        bool
 }
 
 // NewStore builds the signals under cx.
@@ -69,6 +84,8 @@ func NewStore(cx *core.Scope) *Store {
 		Selected:  core.NewSignal(cx, ""),
 		Blocks:    core.NewSignalFunc(cx, []Block{}, sliceEqual[Block]),
 		Age:       core.NewSignal(cx, 0),
+		Grid:      core.NewSignal(cx, false),
+		GridRev:   core.NewSignal(cx, 0),
 	}
 }
 
@@ -101,6 +118,7 @@ func (s *Store) showDemo() {
 	s.demo = true
 	s.mu.Unlock()
 	s.Conn.Set(ConnDemo)
+	s.Grid.Set(false)
 	s.Machines.Set(demoMachines)
 	s.Terminals.Set(demoTerminals)
 	s.startPolling("t1")
@@ -164,9 +182,21 @@ func (s *Store) Connect() {
 					s.Conn.Set(ConnReady)
 					s.mu.Lock()
 					cc := s.client
+					touched := s.gridTouched
 					s.mu.Unlock()
 					if cc != nil {
 						s.refreshLists(cc)
+					}
+					// A real core opens in the terminal: the grid is
+					// what a terminal app is for. Toggling to the
+					// transcript is the user's choice, remembered.
+					if !touched {
+						s.Grid.Set(true)
+						if addr := s.Selected.Get(); addr != "" {
+							s.stopAttach()
+							s.cancelPolling()
+							s.startAttach(addr)
+						}
 					}
 				case hc.StateFailed:
 					s.Conn.Set(ConnFailed)
@@ -217,13 +247,20 @@ func (s *Store) onEvent(params json.RawMessage) {
 }
 
 // Select opens an agent: its transcript loads and the poller follows it.
+// Called from UI handlers, on the engine goroutine.
 func (s *Store) Select(address string) {
-	s.post(func() { s.selectNow(address) })
+	s.selectNow(address)
 }
 
 func (s *Store) selectNow(address string) {
 	s.Selected.Set(address)
 	s.Blocks.Set(nil)
+	s.stopAttach()
+	s.cancelPolling()
+	if s.Grid.Get() {
+		s.startAttach(address)
+		return
+	}
 	s.startPolling(address)
 }
 
@@ -247,10 +284,8 @@ func (s *Store) startPolling(address string) {
 		return
 	}
 	if demo || c == nil {
-		s.post(func() {
-			s.Blocks.Set(demoTranscripts[address])
-			s.Age.Update(func(n int) int { return n + 1 })
-		})
+		s.Blocks.Set(demoTranscripts[address])
+		s.Age.Update(func(n int) int { return n + 1 })
 		return
 	}
 
@@ -353,11 +388,9 @@ func (s *Store) Send(text string) {
 	s.mu.Unlock()
 	if demo || c == nil {
 		// The demo appends the user's line so the view feels alive.
-		s.post(func() {
-			blocks := append(append([]Block{}, s.Blocks.Get()...), Block{Kind: User, Text: text})
-			s.Blocks.Set(blocks)
-			s.Age.Update(func(n int) int { return n + 1 })
-		})
+		blocks := append(append([]Block{}, s.Blocks.Get()...), Block{Kind: User, Text: text})
+		s.Blocks.Set(blocks)
+		s.Age.Update(func(n int) int { return n + 1 })
 		return
 	}
 	c.Call("terminal.send", map[string]any{"terminal": s.Selected.Get(), "text": text + "\n"})

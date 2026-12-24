@@ -327,11 +327,11 @@ func TestStreamFrames(t *testing.T) {
 	}
 	s := NewStream(c, StreamHandler{
 		OnJSON: func(line []byte) { jsonGot <- line },
-		OnData: func(b []byte) { dataGot <- b },
+		OnData: func(_ uint32, b []byte) { dataGot <- b },
 	})
 	// Before framing: hello as a raw line.
 	s.SendJSON(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "hello", "params": map[string]any{"framed": true}})
-	s.Attach(2, "t7")
+	s.Attach(2, "t7", 80, 24)
 	select {
 	case got := <-jsonGot:
 		var m map[string]any

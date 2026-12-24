@@ -33,8 +33,13 @@ const (
 type StreamHandler struct {
 	// A JSON-RPC line: replies before framing, or DATA on channel 0 after.
 	OnJSON func(line []byte)
+	// The hello answer switched the pipe to frames; what to send on the
+	// framed connection starts here.
+	OnFramed func()
+	// An attach reply opened a channel for a terminal.
+	OnChannel func(channel uint32, t Terminal)
 	// The program's bytes on an attached channel.
-	OnData func(bytes []byte)
+	OnData func(channel uint32, bytes []byte)
 	// The core's resize control: cols, rows and whether this viewer leads.
 	OnSize func(cols, rows uint16, leads bool)
 	// The stream closed.
@@ -144,13 +149,20 @@ func (s *Stream) line(line []byte) {
 			Framed bool `json:"framed"`
 		} `json:"result"`
 	}
+	framedNow := false
 	if json.Unmarshal(line, &probe) == nil && probe.Result != nil {
 		s.mu.Lock()
-		s.framed = true
+		if !s.framed {
+			s.framed = true
+			framedNow = true
+		}
 		s.mu.Unlock()
 	}
 	if s.h.OnJSON != nil {
 		s.h.OnJSON(line)
+	}
+	if framedNow && s.h.OnFramed != nil {
+		s.h.OnFramed()
 	}
 }
 
@@ -182,11 +194,22 @@ func (s *Stream) frame(ch uint32, kind byte, payload []byte) {
 			if s.h.OnJSON != nil {
 				s.h.OnJSON(payload)
 			}
+			if s.h.OnChannel != nil {
+				var reply struct {
+					Result *struct {
+						Channel  uint32   `json:"channel"`
+						Terminal Terminal `json:"terminal"`
+					} `json:"result"`
+				}
+				if json.Unmarshal(payload, &reply) == nil && reply.Result != nil && reply.Result.Channel != 0 {
+					s.h.OnChannel(reply.Result.Channel, reply.Result.Terminal)
+				}
+			}
 			return
 		}
 		s.readPending += len(payload)
 		if s.h.OnData != nil {
-			s.h.OnData(payload)
+			s.h.OnData(ch, payload)
 		}
 		s.maybeCredit(ch)
 	case KindSizeControl:
@@ -241,10 +264,38 @@ func (s *Stream) SendJSON(v any) {
 	}
 }
 
-// Attach sends terminal.attach for a terminal; the reply opens a channel
-// whose DATA frames are the program's bytes.
-func (s *Stream) Attach(id int64, address string) {
-	s.SendJSON(map[string]any{"jsonrpc": "2.0", "id": id, "method": "terminal.attach", "params": map[string]any{"address": address}})
+// Attach sends terminal.attach for a terminal at cols by rows; the reply
+// (OnChannel) opens a channel whose DATA frames are the program's bytes.
+func (s *Stream) Attach(id int64, terminal string, cols, rows int) {
+	s.SendJSON(map[string]any{"jsonrpc": "2.0", "id": id, "method": "terminal.attach",
+		"params": map[string]any{"terminal": terminal, "cols": cols, "rows": rows}})
+}
+
+// Hello sends the framed hello that switches the pipe to frames.
+func (s *Stream) Hello() {
+	s.SendJSON(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "hello",
+		"params": map[string]any{"framed": true, "generation": 1, "features": []any{}}})
+}
+
+// DialStream opens a framed connection to the core: the socket when there
+// is one, else an `hc connect` child.
+func DialStream(sock, exe string, h StreamHandler) (*Stream, error) {
+	var link Link
+	var err error
+	if sock != "" {
+		link, err = dialUnix(sock)
+		if err != nil {
+			return nil, err
+		}
+	} else if exe != "" {
+		link, err = startChild(exe)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		return nil, fmt.Errorf("no core")
+	}
+	return NewStream(link, h), nil
 }
 
 // Credit tells the core the viewer consumed n bytes on a channel.

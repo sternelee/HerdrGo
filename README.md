@@ -11,9 +11,15 @@ machines, agents and conversations — to the phone in your pocket.
   status dot: blocked in red, working in amber, done in green.
 - **Workspaces** — agents grouped by the folder they run in, the blocked
   ones counted.
-- **Conversation** — the open agent's screen as a transcript: your `❯`
-  lines, its prose, fenced code as cards, `⏺` tool calls, `⎿` output. One
-  composer with `/` commands.
+- **Terminal** — the real thing: a framed attach to herdr-core and an
+  xterm-style emulator (cursor, scroll regions, SGR 16/256/truecolour,
+  alternate screen, UTF-8, wide characters) drawn as monospace rows with
+  per-cell colours. The keyboard belongs to the program (arrows in SS3 when
+  it asked, Ctrl chords, bracketed paste); resizing the window resizes the
+  program.
+- **Conversation** — or the same screen as a transcript: your `❯` lines,
+  its prose, fenced code as cards, `⏺` tool calls, `⎿` output. One
+  composer with `/` commands. The header toggles between the two.
 - **Remote access** — the desktop dials **out** to an
   [`alma-relay`](https://github.com/yetone/alma-relay) Cloudflare Worker
   (wire-compatible with nanoherdr's, `herdr.leeapp.dev` by default), so a
@@ -53,7 +59,8 @@ nsgo test                      # the UI, headless (HERDR_DEMO=1 stands in)
 | `app.go` | the app: the sidebar, the conversation, the composer, the watch's round screen |
 | `remote.go` | the relay agent and the LAN endpoint, started at boot |
 | `internal/hc/` | herdr-core's protocol: socket discovery, JSON-RPC, the frame codec |
-| `internal/herd/` | the app's state as signals; the transcript parser; the demo herd |
+| `internal/herd/` | the app's state as signals; the transcript parser; the live attach; the demo herd |
+| `internal/term/` | the terminal emulator: the VT parser, the cell grid, key encoding |
 | `internal/relay/` | the relay agent (outbound WSS, `wopen`↔core bridge, credit), the LAN bridge, pairing |
 
 ## Phone pairing

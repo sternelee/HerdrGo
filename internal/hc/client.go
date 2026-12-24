@@ -87,7 +87,7 @@ func newConn(l Link, name string, onLine lineFn) *conn {
 			}
 			trim := trimSpace(line)
 			if len(trim) > 0 && c.onLine != nil {
-				c.onLine(trim)
+				c.onLine(c, trim)
 			}
 		}
 	}()
@@ -210,8 +210,8 @@ func (c *Client) Start(sock, exe string) error {
 
 func (c *Client) startLinks(callsLink, eventsLink Link) {
 	var calls, events *conn
-	calls = newConn(callsLink, "calls", func(line []byte) { c.dispatchConn(calls, line, true) })
-	events = newConn(eventsLink, "events", func(line []byte) { c.dispatchConn(events, line, false) })
+	calls = newConn(callsLink, "calls", func(cc *conn, line []byte) { c.dispatchConn(cc, line, true) })
+	events = newConn(eventsLink, "events", func(cc *conn, line []byte) { c.dispatchConn(cc, line, false) })
 	c.mu.Lock()
 	c.calls = calls
 	c.events = events
@@ -232,7 +232,7 @@ func (c *Client) startLinks(callsLink, eventsLink Link) {
 }
 
 // On line is set after the conn starts; a plain function field.
-type lineFn = func([]byte)
+type lineFn = func(c *conn, line []byte)
 
 func (c *Client) dispatch(line []byte, callsSide bool) { c.dispatchConn(nil, line, callsSide) }
 
@@ -251,7 +251,9 @@ func (c *Client) dispatchConn(conn *conn, line []byte, callsSide bool) {
 	}
 	switch {
 	case msg.Method == "event":
-		c.handler.Event(msg.Params)
+		if c.handler.Event != nil {
+			c.handler.Event(msg.Params)
+		}
 		return
 	case msg.Method == "missed":
 		// A fresh snapshot follows on the calls side.
@@ -280,7 +282,7 @@ func (c *Client) dispatchConn(conn *conn, line []byte, callsSide bool) {
 		}
 		if entry.fn != nil {
 			entry.fn(nil, text)
-		} else {
+		} else if c.handler.Result != nil {
 			c.handler.Result(entry.method, nil, text)
 		}
 		return
@@ -289,7 +291,9 @@ func (c *Client) dispatchConn(conn *conn, line []byte, callsSide bool) {
 		entry.fn(msg.Result, "")
 		return
 	}
-	c.handler.Result(entry.method, msg.Result, "")
+	if c.handler.Result != nil {
+		c.handler.Result(entry.method, msg.Result, "")
+	}
 	if callsSide && entry.method == "hello" && c.state != StateReady {
 		c.setStateLocked(StateReady, "")
 	}
@@ -362,7 +366,7 @@ func (c *Client) failPending(why string) {
 	for _, entry := range all {
 		if entry.fn != nil {
 			entry.fn(nil, why)
-		} else {
+		} else if c.handler.Result != nil {
 			c.handler.Result(entry.method, nil, why)
 		}
 	}

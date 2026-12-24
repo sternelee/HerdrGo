@@ -23,10 +23,16 @@ func Root(cx *core.Scope) core.Node {
 	if cx.Env().Idiom() == core.IdiomWatch {
 		return watchRoot(cx, store, draft)
 	}
-	sidebarOpen := core.NewSignal(cx, true)
+	// Narrow windows (phones) open with the sidebar folded; the header's
+	// toggle brings the herd forward.
+	sidebarOpen := core.NewSignal(cx, cx.Env().Window().Width >= 700)
 	return ui.SidebarShell{
-		Sidebar: []core.Node{agentsSidebar(cx, store)},
-		Open:    sidebarOpen.Get,
+		Sidebar: []core.Node{agentsSidebar(cx, store, func() {
+			if cx.Env().Window().Width < 700 {
+				sidebarOpen.Set(false)
+			}
+		})},
+		Open: sidebarOpen.Get,
 		OnOpenChange: func(open bool) {
 			sidebarOpen.Set(open)
 		},
@@ -70,7 +76,7 @@ func transcriptRows(cx *core.Scope, store *herd.Store) []core.Node {
 }
 
 // agentsSidebar is the machines and agents list.
-func agentsSidebar(cx *core.Scope, store *herd.Store) core.Node {
+func agentsSidebar(cx *core.Scope, store *herd.Store, onOpened func()) core.Node {
 	return ui.Sidebar{
 		SectionsFunc: func() []ui.SidebarSection { return sections(cx, store) },
 		Selected: func() string {
@@ -82,6 +88,7 @@ func agentsSidebar(cx *core.Scope, store *herd.Store) core.Node {
 		OnSelect: func(id string) {
 			if after, ok := strings.CutPrefix(id, "agent:"); ok {
 				store.Select(after)
+				onOpened()
 			}
 		},
 		TestID: "agents",
@@ -251,6 +258,17 @@ func headerRow(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) co
 			TestID:      "open-name",
 		},
 		ui.Button{
+			TextFunc: func() string {
+				if store.Grid.Get() {
+					return "Chat"
+				}
+				return "Terminal"
+			},
+			Icon:    lucide.Terminal,
+			OnPress: store.ToggleGrid,
+			TestID:  "grid-toggle",
+		},
+		ui.Button{
 			Text:    "New",
 			Icon:    lucide.Plus,
 			OnPress: func() { store.NewAgent("shell", "") },
@@ -266,37 +284,45 @@ func openName(store *herd.Store) string {
 	return terminalName(store, addr) + "  ·  " + terminalStatus(store, addr)
 }
 
-// mainPane is the open agent's conversation over the composer.
+// mainPane is the open agent: its live terminal grid, or its transcript
+// with the composer, depending on the toggle and the platform.
 func mainPane(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) core.Node {
-	return core.View{Style: core.Style{FlexGrow: 1, Direction: core.Row}, Children: []core.Node{
-		core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(12), Gap: 8}, Children: []core.Node{
-			transcript(cx, store),
-			composer(cx, store, draft),
-		}},
-	}}
+	return core.Dynamic(func(cx *core.Scope) core.Node {
+		if store.Grid.Get() {
+			return gridView(cx, store)
+		}
+		return core.View{Style: core.Style{FlexGrow: 1, Direction: core.Row}, Children: []core.Node{
+			core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(12), Gap: 8}, Children: []core.Node{
+				transcript(cx, store),
+				composer(cx, store, draft),
+			}},
+		}}
+	})
 }
 
 // transcript is the open agent's screen as a conversation.
 func transcript(cx *core.Scope, store *herd.Store) core.Node {
-	return core.List{
-		Count: func() int { return len(store.Blocks.Get()) },
-		Key: func(i int) any {
-			blocks := store.Blocks.Get()
-			if i < len(blocks) {
-				return store.Age.Get()*1000 + i
-			}
-			return i
-		},
-		EstimatedSize: 44,
-		Row: func(cx *core.Scope, row core.ListRow) core.Node {
-			blocks := store.Blocks.Get()
-			if row.Index() >= len(blocks) {
-				return core.View{}
-			}
-			return blockRow(cx, blocks[row.Index()], row.Index())
-		},
-		TestID: "transcript",
-	}
+	return core.Dynamic(func(cx *core.Scope) core.Node {
+		store.Age.Get()
+		blocks := store.Blocks.Get()
+		rows := make([]core.Node, 0, len(blocks))
+		for i, b := range blocks {
+			rows = append(rows, blockRow(cx, b, i))
+		}
+		if len(rows) == 0 {
+			rows = append(rows, core.Text{
+				Content: "No messages yet.",
+				Style:   core.Style{FontSize: 13, Color: ui.ColorsOf(cx).Muted()},
+			})
+		}
+		return core.Scroll{
+			Style:  core.Style{FlexGrow: 1},
+			TestID: "transcript",
+			Children: []core.Node{
+				core.View{Style: core.Style{Gap: 8, FlexGrow: 1}, Children: rows},
+			},
+		}
+	})
 }
 
 // blockRow draws one block: the user's line right-aligned, prose plain,
