@@ -353,7 +353,7 @@ func tabStrip(cx *core.Scope, store *herd.Store) core.Node {
 	})
 	return core.Scroll{
 		Horizontal: true, HideIndicator: true, TestID: "tabs",
-		Style: core.Style{Height: core.Pt(32), FlexShrink: core.Shrink(0)},
+		Style: core.Style{Height: core.Pt(32), FlexShrink: core.Shrink(0), Background: ui.ColorsOf(cx).Background()},
 		Children: []core.Node{
 			hStack(core.Style{Gap: 4, AlignItems: core.AlignCenter, Padding: core.Symmetric(0, 6)}, items),
 		},

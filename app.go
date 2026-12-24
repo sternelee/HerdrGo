@@ -48,8 +48,10 @@ func Root(cx *core.Scope) core.Node {
 			sidebarOpen.Set(open)
 		},
 		ToggleLabel: "Machines and agents",
+		// The shell's header is one fixed-height row; the tab strip lives
+		// at the top of the content instead of doubling that row.
 		Header: []core.Node{
-			headerColumn(cx, store, draft, settingsOpen, paletteOpen, sidebarOpen),
+			headerRow(cx, store, draft, settingsOpen, paletteOpen, sidebarOpen),
 		},
 		Content: []core.Node{
 			contentArea(cx, store, theme, draft),
@@ -62,24 +64,21 @@ func Root(cx *core.Scope) core.Node {
 	}}
 }
 
-// headerColumn is the title row over the tab strip.
-func headerColumn(cx *core.Scope, store *herd.Store, draft *core.Signal[string], settingsOpen, paletteOpen, sidebarOpen *core.Signal[bool]) core.Node {
-	return core.View{Style: core.Style{Gap: 4}, Children: []core.Node{
-		headerRow(cx, store, draft, settingsOpen, paletteOpen, sidebarOpen),
+// contentArea is the tab strip over the active tab's split tree, both
+// rebuilt when the layout changes. The shell's header is one fixed-height
+// row, so the strip lives at the top of the content instead of doubling it.
+func contentArea(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string]) core.Node {
+	return core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)}, Children: []core.Node{
 		core.Dynamic(func(cx *core.Scope) core.Node {
 			store.Layout.Version.Get()
 			return tabStrip(cx, store)
 		}),
+		core.Dynamic(func(cx *core.Scope) core.Node {
+			store.Layout.Version.Get()
+			return core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)},
+				Children: []core.Node{workspaceView(cx, store, theme, draft)}}
+		}),
 	}}
-}
-
-// contentArea is the active tab's split tree, rebuilt when the layout
-// changes.
-func contentArea(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string]) core.Node {
-	return core.Dynamic(func(cx *core.Scope) core.Node {
-		store.Layout.Version.Get()
-		return workspaceView(cx, store, theme, draft)
-	})
 }
 
 // headerRow names the open agent and holds the window's commands.
