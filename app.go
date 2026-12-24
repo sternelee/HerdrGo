@@ -35,6 +35,10 @@ func Root(cx *core.Scope) core.Node {
 	renameOpen := core.NewSignal(cx, false)
 	renameDraft := core.NewSignal(cx, "")
 	renameCtl = &renameState{open: renameOpen, draft: renameDraft}
+	addMachineOpen := core.NewSignal(cx, false)
+	machineTarget := core.NewSignal(cx, "")
+	machineName := core.NewSignal(cx, "")
+	machineCtl.open = addMachineOpen
 	if cx.Env().Idiom() == core.IdiomWatch {
 		return watchRoot(cx, store, draft)
 	}
@@ -65,10 +69,80 @@ func Root(cx *core.Scope) core.Node {
 	}
 	return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
 		shell,
+		peekOverlay(cx, store, theme, fontScale),
 		settingsSheet(cx, theme, settingsOpen, fontScale),
 		renameSheet(cx, store, renameOpen, renameDraft),
-		palette(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, fontScale),
+		machineSheet(cx, store, addMachineOpen, machineTarget, machineName),
+		palette(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, fontScale, addMachineOpen),
 	}}
+}
+
+// peekOverlay shows a peeked agent as a floating card over the workspace
+// (herdr-app's peek): its live terminal, a "Keep as tab" button and close.
+func peekOverlay(cx *core.Scope, store *herd.Store, theme *core.Signal[string], scale *core.Signal[float32]) core.Node {
+	return core.Dynamic(func(cx *core.Scope) core.Node {
+		addr := store.Peek.Get()
+		if addr == "" {
+			return core.View{}
+		}
+		c := ui.ColorsOf(cx)
+		prog := terminalProgramOf(store, addr)
+		return core.View{
+			Style: core.Style{Position: core.Absolute, Right: core.Pt(18), Bottom: core.Pt(18),
+				Width: core.Pct(66), Height: core.Pct(58), MinWidth: core.Pt(320), MinHeight: core.Pt(220),
+				Background: c.Surface(), CornerRadius: 12, BorderWidth: 1, BorderColor: c.Accent(),
+				Overflow: core.Hidden, ShadowRadius: 24, ShadowColor: core.RGBA(0x000000, 0.35), ShadowOffset: core.Point{Y: 6}},
+			TestID: "peek",
+			Children: []core.Node{
+				hStack(core.Style{Padding: core.Symmetric(5, 8), Gap: 7, AlignItems: core.AlignCenter, Background: c.Inset()}, []core.Node{
+					programTile(cx, prog, 18, 15),
+					core.Text{
+						ContentFunc: func() string { return terminalName(store, addr) + "  ·  " + terminalStatus(store, addr) },
+						Style:       core.Style{FontSize: 12.5, FontWeight: core.FontWeightSemibold, Color: c.Text(), FlexGrow: 1},
+						MaxLines:    1,
+					},
+					ui.Button{Text: "Keep as tab", Variant: ui.ButtonSecondary, Size: ui.SizeSmall,
+						TestID: "peek-keep", OnPress: store.PeekKeep},
+					ui.Button{Icon: lucide.X, Label: "Close peek", Variant: ui.ButtonGhost, Size: ui.SizeSmall,
+						Side: 22, IconSize: 12, TestID: "peek-close", OnPress: store.PeekClose},
+				}),
+				TerminalGrid{Store: store, Address: addr, Theme: theme.Get, Family: monoFont(cx),
+					Scale: func() float32 { return scale.Get() }}.Render(cx),
+			},
+		}
+	})
+}
+
+// machineSheet adds an SSH machine to the core (hc machine add).
+func machineSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], target, name *core.Signal[string]) core.Node {
+	c := ui.ColorsOf(cx)
+	add := func() {
+		if target.Get() != "" {
+			store.AddMachine(name.Get(), target.Get())
+			name.Set("")
+			target.Set("")
+		}
+		open.Set(false)
+	}
+	return ui.Sheet{
+		Open:    open.Get,
+		OnClose: func() { open.Set(false) },
+		Label:   "Add machine",
+		TestID:  "machine-sheet",
+		Children: []core.Node{
+			core.Text{Content: "Add machine", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+			core.Text{Content: "How SSH reaches it: a host from ~/.ssh/config or user@host.",
+				Style: core.Style{FontSize: 12, Color: c.Muted()}},
+			ui.Input{Value: target.Get, OnChange: target.Set, Label: "SSH target",
+				Placeholder: "vps or you@10.0.0.7", TestID: "machine-target", OnSubmit: func(string) { add() }},
+			ui.Input{Value: name.Get, OnChange: name.Set, Label: "Name (optional)",
+				Placeholder: "What to call it here", TestID: "machine-name", OnSubmit: func(string) { add() }},
+			hStack(core.Style{Gap: 8}, []core.Node{
+				ui.Button{Text: "Cancel", Variant: ui.ButtonSecondary, OnPress: func() { open.Set(false) }, TestID: "machine-cancel"},
+				ui.Button{Text: "Add", OnPress: add, TestID: "machine-add"},
+			}),
+		},
+	}
 }
 
 // contentArea is the tab strip over the active tab's split tree, both
@@ -248,7 +322,7 @@ func shortcutDefs() map[string]struct{ apple, other, label string } {
 		"splitRight": {"mod+d", "ctrl+shift+d", "⌘D / Ctrl+Shift+D"},
 		"splitDown":  {"mod+shift+d", "ctrl+shift+e", "⇧⌘D / Ctrl+Shift+E"},
 		"zoom":       {"mod+shift+return", "ctrl+shift+return", "⇧⌘↩ / Ctrl+Shift+Return"},
-		"chat":       {"mod+e", "ctrl+shift+a", "⌘E"},
+		"chat":       {"mod+e", "ctrl+shift+m", "⌘E"},
 		"newAgent":   {"mod+n", "ctrl+shift+n", "⌘N"},
 		"refresh":    {"mod+r", "ctrl+shift+r", "⌘R"},
 		"sidebar":    {"mod+b", "ctrl+shift+b", "⌘B"},
@@ -312,7 +386,8 @@ func hStack(style core.Style, children []core.Node) core.Node {
 
 // agentsSidebar is the machines and agents list.
 func agentsSidebar(cx *core.Scope, store *herd.Store, onPicked func()) core.Node {
-	return ui.Sidebar{
+	c := ui.ColorsOf(cx)
+	sidebar := ui.Sidebar{
 		SectionsFunc: func() []ui.SidebarSection { return sections(cx, store) },
 		Selected: func() string {
 			addr := store.Selected.Get()
@@ -329,6 +404,26 @@ func agentsSidebar(cx *core.Scope, store *herd.Store, onPicked func()) core.Node
 		},
 		TestID: "agents",
 	}
+	// The agent filter sits over the list; Esc clears it when focused.
+	filterBox := core.View{Style: core.Style{Padding: core.Symmetric(6, 8)}, Children: []core.Node{
+		ui.Input{
+			Value:       store.Filter.Get,
+			OnChange:    store.Filter.Set,
+			Placeholder: "Filter agents",
+			Label:       "Filter agents",
+			TestID:      "agent-filter",
+			Style:       core.Style{Height: core.Pt(26), FontSize: 12, Background: c.Field(), BorderColor: c.FieldBorder(), BorderWidth: 1, CornerRadius: 6},
+			OnKeyPress: func(key string) {
+				if key == "escape" {
+					store.Filter.Set("")
+				}
+			},
+		},
+	}}
+	return core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)}, Children: []core.Node{
+		filterBox,
+		core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)}, Children: []core.Node{sidebar}},
+	}}
 }
 
 func sections(cx *core.Scope, store *herd.Store) []ui.SidebarSection {
@@ -341,6 +436,7 @@ func sections(cx *core.Scope, store *herd.Store) []ui.SidebarSection {
 		if name == "" {
 			name = m.Target
 		}
+		machineName := name
 		machineItems = append(machineItems, ui.SidebarItem{
 			ID:               "machine:" + name,
 			Text:             name,
@@ -348,17 +444,32 @@ func sections(cx *core.Scope, store *herd.Store) []ui.SidebarSection {
 			Subtitle:         machineNote(m),
 			Dimmed:           func() bool { return !m.Connected() },
 			SubtitleIconTint: func() core.Color { return machineColor(cx, m) },
+			Menu: []core.Node{
+				ui.MenuItem{Text: "Remove machine", Icon: lucide.Trash, Variant: ui.MenuItemDanger,
+					TestID: "machine-remove-" + machineName, OnSelect: func() { store.RemoveMachine(machineName) }},
+			},
 		})
 	}
-	var machineSection ui.SidebarSection
-	if len(machineItems) > 0 {
-		machineSection = ui.SidebarSection{Title: "MACHINES", Items: machineItems}
+	machineActions := ui.Button{
+		Icon: lucide.Plus, Label: "Add machine", Variant: ui.ButtonGhost, Size: ui.SizeSmall,
+		Side: 22, IconSize: 13, TestID: "add-machine",
+		OnPress: func() {
+			if machineCtl.open != nil {
+				machineCtl.open.Set(true)
+			}
+		},
 	}
+	machineSection := ui.SidebarSection{Title: "MACHINES", Items: machineItems, Actions: machineActions}
 
 	// Agents grouped by the folder they run in, the blocked ones counted.
+	// The filter narrows them by name, address, folder or status.
+	filter := strings.ToLower(strings.TrimSpace(store.Filter.Get()))
 	bySpace := map[string][]herd.Terminal{}
 	var order []string
 	for _, t := range terminals {
+		if filter != "" && !agentMatches(store, t, filter) {
+			continue
+		}
 		space := t.Workspace()
 		if _, ok := bySpace[space]; !ok {
 			order = append(order, space)
@@ -366,21 +477,39 @@ func sections(cx *core.Scope, store *herd.Store) []ui.SidebarSection {
 		bySpace[space] = append(bySpace[space], t)
 	}
 	var agentSections []ui.SidebarSection
-	if machineSection.Title != "" {
-		agentSections = append(agentSections, machineSection)
-	}
+	agentSections = append(agentSections, machineSection)
 	for _, space := range order {
 		var items []ui.SidebarItem
-		for _, t := range bySpace[space] {
+		for _, t := range orderWorkers(bySpace[space]) {
 			addr := t.Address
+			worker := t.Parent != ""
 			items = append(items, ui.SidebarItem{
-				ID:               "agent:" + addr,
-				TextFunc:         func() string { return terminalName(store, addr) },
-				Icon:             func() *core.SVG { return terminalGlyph(store, addr) },
-				SubtitleFunc:     func() string { return terminalStatus(store, addr) },
+				ID: "agent:" + addr,
+				TextFunc: func() string {
+					name := terminalName(store, addr)
+					if worker {
+						name = "↳ " + name
+					}
+					return name
+				},
+				Icon: func() *core.SVG { return terminalGlyph(store, addr) },
+				SubtitleFunc: func() string {
+					store.SeenRev.Get() // tracked: unseen-done changes the label
+					if store.UnseenDone(addr) {
+						return "Done"
+					}
+					return terminalStatus(store, addr)
+				},
 				SubtitleIcon:     lucide.Bot,
 				SubtitleIconTint: func() core.Color { return statusColor(cx, store, addr) },
-				TestID:           "agent-" + addr,
+				Trailing:         unseenDot(cx, store, addr),
+				Menu: []core.Node{
+					ui.MenuItem{Text: "Peek", Icon: lucide.Eye, TestID: "menu-peek-" + addr, OnSelect: func() { store.PeekOpen(addr) }},
+					ui.MenuItem{Text: "Open in split right", Icon: lucide.Columns2, OnSelect: func() { store.OpenInSplit(addr, false) }},
+					ui.MenuItem{Text: "Open in split down", Icon: lucide.Rows2, OnSelect: func() { store.OpenInSplit(addr, true) }},
+					ui.MenuItem{Text: "Stop agent", Icon: lucide.Square, Variant: ui.MenuItemDanger, OnSelect: func() { store.Stop(addr) }},
+				},
+				TestID: "agent-" + addr,
 			})
 		}
 		blocked := 0
@@ -399,6 +528,69 @@ func sections(cx *core.Scope, store *herd.Store) []ui.SidebarSection {
 		agentSections = append(agentSections, sec)
 	}
 	return agentSections
+}
+
+// agentMatches reports whether a terminal matches the sidebar filter.
+func agentMatches(store *herd.Store, t herd.Terminal, filter string) bool {
+	hay := strings.ToLower(strings.Join([]string{
+		terminalName(store, t.Address), t.Address, t.Workspace(), terminalStatus(store, t.Address), t.Name, t.Agent,
+	}, " "))
+	return strings.Contains(hay, filter)
+}
+
+// orderWorkers places workers (terminals with a Parent) directly under
+// their parent agent, as herdr-app lists agents started by another agent.
+func orderWorkers(terms []herd.Terminal) []herd.Terminal {
+	byAddr := map[string]herd.Terminal{}
+	for _, t := range terms {
+		byAddr[t.Address] = t
+	}
+	children := map[string][]herd.Terminal{}
+	for _, t := range terms {
+		if t.Parent != "" {
+			if _, ok := byAddr[t.Parent]; ok {
+				children[t.Parent] = append(children[t.Parent], t)
+			}
+		}
+	}
+	seen := map[string]bool{}
+	var out []herd.Terminal
+	var add func(t herd.Terminal)
+	add = func(t herd.Terminal) {
+		if seen[t.Address] {
+			return
+		}
+		seen[t.Address] = true
+		out = append(out, t)
+		for _, c := range children[t.Address] {
+			add(c)
+		}
+	}
+	for _, t := range terms {
+		if t.Parent == "" {
+			add(t)
+		}
+	}
+	for _, t := range terms {
+		add(t)
+	}
+	return out
+}
+
+// unseenDot marks an agent that finished while the user looked elsewhere.
+func unseenDot(cx *core.Scope, store *herd.Store, addr string) core.Node {
+	c := ui.ColorsOf(cx)
+	return core.View{
+		Style:  core.Style{Width: core.Pt(8), Height: core.Pt(8)},
+		TestID: "unseen-" + addr,
+		Children: []core.Node{core.Dynamic(func(cx *core.Scope) core.Node {
+			store.SeenRev.Get()
+			if store.UnseenDone(addr) {
+				return dot(c.Up())
+			}
+			return core.View{}
+		})},
+	}
 }
 
 func blockedCount(store *herd.Store, space string) int {
@@ -512,6 +704,14 @@ type renameState struct {
 }
 
 var renameCtl *renameState
+
+// machineCtl is the add-machine sheet's signals, set by Root.
+var machineCtl struct {
+	open *core.Signal[bool]
+}
+
+// renameCtlMachine binds the add-machine sheet's open signal.
+func init() {}
 
 // openRenameTab opens the rename sheet for a tab.
 func openRenameTab(store *herd.Store, t *herd.Tab) {

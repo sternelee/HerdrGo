@@ -51,6 +51,12 @@ type Store struct {
 	GridRev *core.Signal[int]
 	// Layout is the tabs and split panes.
 	Layout *Layout
+	// Filter is the sidebar's agent search text.
+	Filter *core.Signal[string]
+	// Peek is the address shown in the peek overlay, "" when closed.
+	Peek *core.Signal[string]
+	// SeenRev bumps when the seen state of an agent changes.
+	SeenRev *core.Signal[int]
 
 	client *hc.Client
 	// atts are the live attaches by terminal address.
@@ -61,6 +67,16 @@ type Store struct {
 	mu       sync.Mutex
 	demo     bool
 	lastRead string
+
+	// seen remembers the status key of each agent the user has looked at.
+	seen map[string]string
+	// listsLoaded is set once the first terminal list arrived; prune waits
+	// for it so the first snapshot never clears panes.
+	listsLoaded bool
+	// pendingPane is the pane that adopts the next new terminal.
+	pendingPane   string
+	pendingOpen   bool
+	pendingExpiry int
 
 	pollMu  sync.Mutex
 	polling string
@@ -78,6 +94,10 @@ func NewStore(cx *core.Scope) *Store {
 		Blocks:    core.NewSignalFunc(cx, []Block{}, sliceEqual[Block]),
 		Age:       core.NewSignal(cx, 0),
 		GridRev:   core.NewSignal(cx, 0),
+		Filter:    core.NewSignal(cx, ""),
+		Peek:      core.NewSignal(cx, ""),
+		SeenRev:   core.NewSignal(cx, 0),
+		seen:      map[string]string{},
 		atts:      map[string]*attachState{},
 		sizes:     map[string][2]int{},
 	}
@@ -98,6 +118,9 @@ func sliceEqual[T any](a, b []T) bool {
 	}
 	return true
 }
+
+// Scope returns the store's root scope.
+func (s *Store) Scope() *core.Scope { return s.cx }
 
 // post runs fn on the engine goroutine under the root's scope.
 func (s *Store) post(fn func()) {
@@ -150,12 +173,7 @@ func (s *Store) Connect() {
 					Machines  []Machine  `json:"machines"`
 				}
 				if json.Unmarshal(result, &reply) == nil {
-					s.post(func() {
-						s.Terminals.Set(reply.Terminals)
-						if len(reply.Machines) > 0 {
-							s.Machines.Set(reply.Machines)
-						}
-					})
+					s.post(func() { s.applyTerminals(reply.Terminals, reply.Machines) })
 				}
 			case "terminal.read":
 				var reply struct {
@@ -299,6 +317,23 @@ func (s *Store) SplitFocused(vertical bool) {
 	s.syncPanes()
 }
 
+// OpenInSplit splits the focused pane and shows address in the new pane.
+func (s *Store) OpenInSplit(address string, vertical bool) {
+	if address == "" {
+		return
+	}
+	// If the address is already open in the active tab, focus it instead.
+	if tab := s.Layout.ActiveTab(); tab != nil {
+		if p := PaneByAddress(tab, address); p != nil {
+			s.Layout.FocusPane(p.ID)
+			s.syncPanes()
+			return
+		}
+	}
+	s.Layout.Split("", vertical, address)
+	s.syncPanes()
+}
+
 // SplitPane splits a specific pane.
 func (s *Store) SplitPane(paneID string, vertical bool) {
 	t := s.Layout.ActiveTab()
@@ -337,18 +372,30 @@ func (s *Store) CloseTab(i int) {
 	s.syncPanes()
 }
 
-// NewTab opens a new tab showing the first free terminal.
+// NewTab opens a new tab. With a real core it starts a shell in the
+// focused terminal's folder and shows it when it appears (herdr-app's
+// behaviour); the demo picks the next free fake terminal instead.
 func (s *Store) NewTab() {
 	t := s.Layout.NewTab()
 	if t == nil {
 		return
 	}
-	if p := AllPanes(t); len(p) > 0 {
+	panes := AllPanes(t)
+	if len(panes) == 0 {
+		return
+	}
+	s.mu.Lock()
+	demo := s.demo
+	s.mu.Unlock()
+	if demo {
 		if addr := s.freeAddress(t); addr != "" {
-			p[0].Address = addr
+			panes[0].Address = addr
 		}
+		s.syncPanes()
+		return
 	}
 	s.syncPanes()
+	s.spawnShell(panes[0].ID)
 }
 
 // SetActiveTab switches tabs and re-syncs.
@@ -482,6 +529,117 @@ func (s *Store) refreshOne(t Terminal) {
 	s.Terminals.Set(list)
 }
 
+// AddMachine adds an SSH machine to the core (hc machine add).
+func (s *Store) AddMachine(name, target string) {
+	s.mu.Lock()
+	c, demo := s.client, s.demo
+	s.mu.Unlock()
+	if demo || c == nil || target == "" {
+		return
+	}
+	params := map[string]any{"target": target}
+	if name != "" {
+		params["name"] = name
+	}
+	c.CallFunc("machine.add", params, func(result json.RawMessage, errText string) {
+		s.Refresh()
+	})
+}
+
+// RemoveMachine forgets a machine.
+func (s *Store) RemoveMachine(name string) {
+	s.mu.Lock()
+	c, demo := s.client, s.demo
+	s.mu.Unlock()
+	if demo || c == nil || name == "" {
+		return
+	}
+	c.CallFunc("machine.rm", map[string]any{"machine": name}, func(_ json.RawMessage, _ string) {
+		s.Refresh()
+	})
+}
+
+// RenameMachine renames a machine.
+func (s *Store) RenameMachine(from, to string) {
+	s.mu.Lock()
+	c, demo := s.client, s.demo
+	s.mu.Unlock()
+	if demo || c == nil || from == "" || to == "" {
+		return
+	}
+	c.CallFunc("machine.rename", map[string]any{"machine": from, "new_name": to}, func(_ json.RawMessage, _ string) {
+		s.Refresh()
+	})
+}
+
+// PeekOpen shows an agent in the peek overlay (herdr-app: a worker without
+// a pane opens in peek over the tab).
+func (s *Store) PeekOpen(address string) {
+	if address == "" {
+		return
+	}
+	s.Peek.Set(address)
+	s.MarkSeen(address)
+	s.syncPanes()
+}
+
+// PeekClose hides the peek overlay.
+func (s *Store) PeekClose() {
+	s.Peek.Set("")
+	s.syncPanes()
+}
+
+// PeekKeep turns the peeked agent into a tab of its own.
+func (s *Store) PeekKeep() {
+	addr := s.Peek.Get()
+	if addr == "" {
+		return
+	}
+	s.Peek.Set("")
+	t := s.Layout.NewTab()
+	if t != nil {
+		if ps := AllPanes(t); len(ps) > 0 {
+			ps[0].Address = addr
+		}
+	}
+	s.syncPanes()
+}
+
+// seenKey identifies an agent's status moment, so "done" stays unseen
+// until the user looks at it.
+func seenKey(t Terminal) string {
+	return t.Word() + "|" + itoa(int(t.StatusMs)) + "|" + itoa(int(t.Turn))
+}
+
+// MarkSeen notes that the user looked at an agent.
+func (s *Store) MarkSeen(address string) {
+	if address == "" {
+		return
+	}
+	for _, t := range s.Terminals.Get() {
+		if t.Address != address {
+			continue
+		}
+		key := seenKey(t)
+		if s.seen[address] != key {
+			s.seen[address] = key
+			s.SeenRev.Update(func(n int) int { return n + 1 })
+		}
+		return
+	}
+}
+
+// UnseenDone reports whether an agent finished while the user was looking
+// elsewhere (herdr-app's "Done": finished and not seen yet).
+func (s *Store) UnseenDone(address string) bool {
+	for _, t := range s.Terminals.Get() {
+		if t.Address == address {
+			return t.Word() == "done" && s.seen[address] != seenKey(t)
+		}
+	}
+	return false
+}
+
 // Refresh asks the core for fresh lists.
 func (s *Store) Refresh() {
 	s.mu.Lock()
@@ -531,20 +689,177 @@ func (s *Store) NewAgent(name, cwd string) {
 	if demo || c == nil {
 		return
 	}
+	if cwd == "" {
+		cwd = s.inheritCwd()
+	}
+	// Where the new terminal shows up once the core reports it: the
+	// focused pane when it is empty, else the focused pane takes it.
+	if tab := s.Layout.ActiveTab(); tab != nil {
+		if _, p := FindPane(tab, tab.Focus); p != nil {
+			if p.Address == "" {
+				s.pendingPane = p.ID
+				s.pendingOpen = false
+			} else {
+				s.pendingPane = ""
+				s.pendingOpen = true
+			}
+			s.armPendingExpiry()
+		}
+	}
 	params := map[string]any{"name": name}
 	if cwd != "" {
 		params["cwd"] = cwd
 	}
-	c.Call("terminal.run", params)
+	c.CallFunc("terminal.run", params, func(result json.RawMessage, errText string) {
+		if errText != "" {
+			s.mu.Lock()
+			s.pendingPane, s.pendingOpen = "", false
+			s.mu.Unlock()
+			return
+		}
+		// The new terminal's address comes with the list refresh.
+		s.Refresh()
+	})
 }
 
-// Stop ends an agent and removes its pane once it is gone.
+// spawnShell starts a shell for a fresh tab pane in the focused folder.
+func (s *Store) spawnShell(paneID string) {
+	s.mu.Lock()
+	c := s.client
+	s.mu.Unlock()
+	if c == nil {
+		return
+	}
+	cwd := s.inheritCwd()
+	s.pendingPane = paneID
+	s.pendingOpen = false
+	s.armPendingExpiry()
+	params := map[string]any{"name": "shell"}
+	if cwd != "" {
+		params["cwd"] = cwd
+	}
+	c.CallFunc("terminal.run", params, func(result json.RawMessage, errText string) {
+		if errText != "" {
+			s.mu.Lock()
+			s.pendingPane, s.pendingOpen = "", false
+			s.mu.Unlock()
+			return
+		}
+		s.Refresh()
+	})
+}
+
+// inheritCwd is the focused terminal's folder, which new terminals start
+// in (herdr-app: "New tabs start in the focused terminal's folder").
+func (s *Store) inheritCwd() string {
+	addr := s.Selected.Get()
+	if tab := s.Layout.ActiveTab(); tab != nil {
+		if _, p := FindPane(tab, tab.Focus); p != nil && p.Address != "" {
+			addr = p.Address
+		}
+	}
+	for _, t := range s.Terminals.Get() {
+		if t.Address != addr {
+			continue
+		}
+		if t.Cwd != "" {
+			return t.Cwd
+		}
+		if t.Foreground != nil && t.Foreground.Cwd != "" {
+			return t.Foreground.Cwd
+		}
+		if t.ForegroundCwd != "" {
+			return t.ForegroundCwd
+		}
+	}
+	return ""
+}
+
+// armPendingExpiry drops a pending adoption after a few seconds so a
+// failed start never surprises later.
+func (s *Store) armPendingExpiry() {
+	s.pendingExpiry++
+	token := s.pendingExpiry
+	s.cx.AfterFunc(6*time.Second, func() {
+		s.post(func() {
+			if s.pendingExpiry == token {
+				s.pendingPane, s.pendingOpen = "", false
+			}
+		})
+	})
+}
+
+// applyTerminals stores a fresh snapshot, prunes panes whose terminals
+// are gone, adopts a just-started terminal and re-syncs attaches.
+func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
+	prev := s.Terminals.Get()
+	prevSet := map[string]bool{}
+	for _, t := range prev {
+		prevSet[t.Address] = true
+	}
+	s.Terminals.Set(terms)
+	if len(machines) > 0 {
+		s.Machines.Set(machines)
+	}
+	known := map[string]bool{}
+	var fresh []string
+	for _, t := range terms {
+		known[t.Address] = true
+		if s.listsLoaded && !prevSet[t.Address] {
+			fresh = append(fresh, t.Address)
+		}
+	}
+	if s.listsLoaded {
+		s.Layout.PruneAddress(known)
+		if len(fresh) > 0 {
+			addr := fresh[0]
+			switch {
+			case s.pendingPane != "":
+				pane := s.pendingPane
+				s.pendingPane = ""
+				s.OpenPaneAddress(pane, addr)
+			case s.pendingOpen:
+				s.pendingOpen = false
+				s.Select(addr)
+			}
+		}
+	}
+	s.listsLoaded = true
+	s.syncPanes()
+}
+
+// Stop ends an agent and removes its pane once it is gone (herdr-app's
+// stop: kill, then rm retried for a few seconds while the program exits).
 func (s *Store) Stop(address string) {
 	s.mu.Lock()
 	c, demo := s.client, s.demo
 	s.mu.Unlock()
-	if demo || c == nil {
+	if demo || c == nil || address == "" {
 		return
 	}
-	c.Call("terminal.kill", map[string]any{"terminal": address})
+	c.CallFunc("terminal.kill", map[string]any{"terminal": address}, func(_ json.RawMessage, _ string) {
+		s.rmRetry(c, address, 0)
+	})
+}
+
+// rmRetry tries terminal.rm until the core accepts it (the program has
+// exited) or ~6 s pass.
+func (s *Store) rmRetry(c *hc.Client, address string, attempt int) {
+	if attempt >= 14 {
+		s.Refresh()
+		return
+	}
+	// (Called from the reader goroutine: switch to the engine before
+	// arming a timer on the root scope.)
+	s.post(func() {
+		s.cx.AfterFunc(420*time.Millisecond, func() {
+			c.CallFunc("terminal.rm", map[string]any{"terminal": address}, func(_ json.RawMessage, errText string) {
+				if errText == "" {
+					s.Refresh()
+					return
+				}
+				s.rmRetry(c, address, attempt+1)
+			})
+		})
+	})
 }

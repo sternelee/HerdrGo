@@ -17,7 +17,7 @@ import (
 
 // palette is the command dialog. open is the signal the shortcuts and the
 // header button set.
-func palette(cx *core.Scope, store *herd.Store, theme *core.Signal[string], open *core.Signal[bool], settingsOpen, sidebarOpen *core.Signal[bool], scale *core.Signal[float32]) core.Node {
+func palette(cx *core.Scope, store *herd.Store, theme *core.Signal[string], open *core.Signal[bool], settingsOpen, sidebarOpen *core.Signal[bool], scale *core.Signal[float32], addMachineOpen *core.Signal[bool]) core.Node {
 	return ui.CommandDialog{
 		Open: open.Get,
 		OnOpenChange: func(v bool, _ base.Reason) {
@@ -31,7 +31,7 @@ func palette(cx *core.Scope, store *herd.Store, theme *core.Signal[string], open
 			Items:       func() []base.CommandItem { return paletteItems(store) },
 			OnSelect: func(id string) {
 				open.Set(false)
-				runPaletteItem(store, theme, settingsOpen, sidebarOpen, scale, id)
+				runPaletteItem(store, theme, settingsOpen, sidebarOpen, scale, addMachineOpen, id)
 			},
 		},
 	}
@@ -56,12 +56,16 @@ func paletteItems(store *herd.Store) []base.CommandItem {
 		{ID: "cmd:focus-up", Label: "Focus pane up", Group: "Panes", Icon: lucide.ArrowUp(), Shortcut: shortcutLabel("focusUp")},
 		{ID: "cmd:focus-down", Label: "Focus pane down", Group: "Panes", Icon: lucide.ArrowDown(), Shortcut: shortcutLabel("focusDown")},
 		{ID: "cmd:clear", Label: "Clear terminal", Keywords: []string{"clear", "screen"}, Group: "Panes", Icon: lucide.Eraser(), Shortcut: shortcutLabel("clear")},
+		{ID: "cmd:select-all", Label: "Select all in terminal", Keywords: []string{"copy", "selection"}, Group: "Panes", Icon: lucide.TextCursor(), Shortcut: "⌘A / Ctrl+Shift+A"},
+		{ID: "cmd:copy", Label: "Copy selection", Keywords: []string{"copy", "clipboard"}, Group: "Panes", Icon: lucide.Copy()},
 		{ID: "cmd:new-agent", Label: "New shell", Keywords: []string{"agent", "terminal"}, Group: "App", Icon: lucide.Terminal(), Shortcut: shortcutLabel("newAgent")},
 		{ID: "cmd:refresh", Label: "Refresh", Group: "App", Icon: lucide.RefreshCw(), Shortcut: shortcutLabel("refresh")},
 		{ID: "cmd:sidebar", Label: "Toggle sidebar", Group: "App", Icon: lucide.PanelLeft(), Shortcut: shortcutLabel("sidebar")},
 		{ID: "cmd:zoom-in", Label: "Text size: Larger", Group: "App", Icon: lucide.ZoomIn(), Shortcut: shortcutLabel("zoomIn")},
 		{ID: "cmd:zoom-out", Label: "Text size: Smaller", Group: "App", Icon: lucide.ZoomOut(), Shortcut: shortcutLabel("zoomOut")},
 		{ID: "cmd:zoom-reset", Label: "Text size: Reset", Group: "App", Icon: lucide.RotateCcw(), Shortcut: shortcutLabel("zoomReset")},
+		{ID: "cmd:add-machine", Label: "Add machine…", Keywords: []string{"ssh", "remote", "host"}, Group: "App", Icon: lucide.Server()},
+		{ID: "cmd:peek-close", Label: "Close peek", Keywords: []string{"peek"}, Group: "App", Icon: lucide.Eye()},
 		{ID: "cmd:settings", Label: "Settings…", Group: "App", Icon: lucide.Settings()},
 	}
 	for i, name := range uiThemeNames() {
@@ -90,6 +94,10 @@ func paletteItems(store *herd.Store) []base.CommandItem {
 			ID: "agent:" + t.Address, Label: "Agent: " + name, Description: desc,
 			Group: "Agents", Icon: programGlyph(t), Checked: store.Selected.Get() == t.Address,
 		})
+		items = append(items, base.CommandItem{
+			ID: "peek:" + t.Address, Label: "Peek: " + name, Description: desc,
+			Keywords: []string{"peek", "overlay"}, Group: "Agents", Icon: lucide.Eye(),
+		})
 	}
 	return items
 }
@@ -101,7 +109,7 @@ func programGlyph(t herd.Terminal) *core.SVG {
 	return lucide.SquareTerminal()
 }
 
-func runPaletteItem(store *herd.Store, theme *core.Signal[string], settingsOpen, sidebarOpen *core.Signal[bool], scale *core.Signal[float32], id string) {
+func runPaletteItem(store *herd.Store, theme *core.Signal[string], settingsOpen, sidebarOpen *core.Signal[bool], scale *core.Signal[float32], addMachineOpen *core.Signal[bool], id string) {
 	switch {
 	case id == "cmd:newtab":
 		store.NewTab()
@@ -133,6 +141,22 @@ func runPaletteItem(store *herd.Store, theme *core.Signal[string], settingsOpen,
 				store.GridInput(p.Address, "l", termModsCtrl)
 			}
 		}
+	case id == "cmd:select-all":
+		if addr := focusedGridAddress(store); addr != "" {
+			selectAllInGrid(store, addr)
+		}
+	case id == "cmd:copy":
+		if addr := focusedGridAddress(store); addr != "" {
+			if txt := selectionTextIn(store, addr); txt != "" {
+				copyTextToClipboard(store.Scope(), txt)
+			} else {
+				copyTextToClipboard(store.Scope(), store.GridText(addr))
+			}
+		}
+	case id == "cmd:add-machine":
+		addMachineOpen.Set(true)
+	case id == "cmd:peek-close":
+		store.PeekClose()
 	case id == "cmd:zoom-in":
 		adjustScale(scale, 0.1)
 	case id == "cmd:zoom-out":
@@ -172,5 +196,7 @@ func runPaletteItem(store *herd.Store, theme *core.Signal[string], settingsOpen,
 		store.SetActiveTab(i)
 	case strings.HasPrefix(id, "agent:"):
 		store.Select(strings.TrimPrefix(id, "agent:"))
+	case strings.HasPrefix(id, "peek:"):
+		store.PeekOpen(strings.TrimPrefix(id, "peek:"))
 	}
 }

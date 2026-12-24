@@ -173,6 +173,9 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 				case "v":
 					pasteNow()
 					return true
+				case "a":
+					selectAllInGrid(store, address)
+					return true
 				}
 				return false
 			}
@@ -185,6 +188,9 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 					return true
 				case "v":
 					pasteNow()
+					return true
+				case "a":
+					selectAllInGrid(store, address)
 					return true
 				}
 			}
@@ -589,6 +595,61 @@ func monoFont(cx *core.Scope) string {
 		return "monospace"
 	}
 	return "DejaVu Sans Mono"
+}
+
+// focusedGridAddress is the focused pane's address when it shows a grid.
+func focusedGridAddress(store *herd.Store) string {
+	tab := store.Layout.ActiveTab()
+	if tab == nil {
+		return ""
+	}
+	if _, p := herd.FindPane(tab, tab.Focus); p != nil && p.Address != "" && !p.Chat {
+		return p.Address
+	}
+	return ""
+}
+
+// selectAllInGrid selects the screen and its scrollback on the main
+// screen, or just the screen in a full-screen program (herdr-app's
+// terminal.select_all).
+func selectAllInGrid(store *herd.Store, address string) {
+	st, ok := gridStates[address]
+	if !ok {
+		return
+	}
+	screen := store.GridScreen(address)
+	if screen == nil {
+		return
+	}
+	hist := len(scrollbackTail(screen))
+	startY := 0
+	if screen.Alt {
+		startY = hist
+	}
+	cols := screen.Cols
+	if cols < 1 {
+		cols = 1
+	}
+	st.selStart.Set(cellPos{X: 0, Y: startY, Set: true})
+	st.selEnd.Set(cellPos{X: cols - 1, Y: hist + screen.Rows - 1, Set: true})
+}
+
+// selectionTextIn is an address's current selected text.
+func selectionTextIn(store *herd.Store, address string) string {
+	st, ok := gridStates[address]
+	if !ok {
+		return ""
+	}
+	s, e := st.selStart.Get(), st.selEnd.Get()
+	if !s.Set || !e.Set || s == e {
+		return ""
+	}
+	screen := store.GridScreen(address)
+	if screen == nil {
+		return ""
+	}
+	a, b := orderCells(s, e)
+	return selectionText(screen, a, b)
 }
 
 // --- clipboard ---

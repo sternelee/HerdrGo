@@ -10,7 +10,17 @@ machines, agents and conversations — to the phone in your pocket.
 - **Machines** — every machine the core knows, its agents as one row with a
   status dot: blocked in red, working in amber, done in green.
 - **Workspaces** — agents grouped by the folder they run in, the blocked
-  ones counted.
+  ones counted, workers listed under the agent that started them, a filter
+  over the list, and a green dot on an agent that finished while you looked
+  elsewhere (looking at it clears the dot). Each agent's context menu peeks
+  it over the workspace, opens it in a split, or stops it.
+- **Peek** — a floating card over the tab (herdr-app's peek): the agent's
+  live terminal with *Keep as tab* and close.
+- **Machines** — add an SSH machine from the sidebar's plus or the palette
+  (`machine.add`), remove it from its context menu; new tabs and agents
+  start in the focused terminal's folder (`terminal.run` with `cwd`), and
+  stopping an agent kills it then removes its terminal once the program has
+  exited (retried for a few seconds).
 - **Tabs and split panes** — after gorex: a rounded pill track of tabs with
   each tab's program tiles in their own colours, its name and folder, a green
   dot while a pane prints, an amber dot when an agent needs you; double-click

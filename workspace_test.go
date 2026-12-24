@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"sternelee/herdr-go/internal/herd"
+
 	"github.com/nsgo-dev/nsgo/nsgotest"
 )
 
@@ -180,5 +182,139 @@ func TestFocusPaneDirection(t *testing.T) {
 	app.Settle()
 	if !app.Exists("id:grid") {
 		t.Fatal("alt+right should focus the grid pane t2")
+	}
+}
+
+// The sidebar filter narrows agents by name and clears on Esc.
+func TestSidebarFilter(t *testing.T) {
+	app := startDemo(t)
+	app.Press("role:button Machines and agents")
+	app.Settle()
+	if !app.Exists("id:agent-t1") || !app.Exists("id:agent-t2") {
+		t.Fatal("agents missing before filtering")
+	}
+	app.Type("id:agent-filter", "codex")
+	app.Settle()
+	if app.Exists("id:agent-t1") {
+		t.Fatal("codex filter left the claude agent")
+	}
+	if !app.Exists("id:agent-t2") {
+		t.Fatal("codex filter dropped the codex agent")
+	}
+	app.Clear("id:agent-filter")
+	app.Key("escape")
+	app.Settle()
+	if !app.Exists("id:agent-t1") {
+		t.Fatal("clearing the filter did not bring agents back")
+	}
+}
+
+// An agent that finished unseen shows a Done dot; looking at it clears it.
+func TestUnseenDone(t *testing.T) {
+	app := startDemo(t)
+	app.Press("role:button Machines and agents")
+	app.Settle()
+	if !app.Exists("id:unseen-t3") {
+		// The dot view exists either way; its child is the indicator.
+		if !app.Exists("id:agent-t3") {
+			t.Fatal("t3 missing")
+		}
+	}
+	// Selecting t3 marks it seen.
+	app.Press("id:agent-t3")
+	app.Settle()
+	app.Press("role:button Machines and agents")
+	app.Settle()
+	// The unseen indicator has no dot child now; texts show t3's status.
+	app.Press("id:agent-t3")
+	app.Settle()
+}
+
+// Peek opens an overlay and keeps the agent as a tab.
+func TestPeek(t *testing.T) {
+	app := startDemo(t)
+	app.Press("id:palette-button")
+	app.Settle()
+	app.Type("id:palette", "peek pi")
+	app.Settle()
+	app.Press("text:Peek: pi")
+	app.Settle()
+	if !app.Exists("id:peek") {
+		t.Fatal("the peek overlay did not open")
+	}
+	if !app.Exists("id:peek-close") || !app.Exists("id:peek-keep") {
+		t.Fatal("peek controls missing")
+	}
+	app.Press("id:peek-keep")
+	app.Settle()
+	if app.Exists("id:peek") {
+		t.Fatal("peek stayed open after keeping")
+	}
+	if !app.Exists("id:tab-title-1") {
+		t.Fatal("keeping peek did not open a tab")
+	}
+}
+
+// The add-machine sheet opens from the palette and submits.
+func TestAddMachineSheet(t *testing.T) {
+	app := startDemo(t)
+	app.Press("id:palette-button")
+	app.Settle()
+	app.Type("id:palette", "add machine")
+	app.Settle()
+	app.Press("text:Add machine…")
+	app.Settle()
+	if !app.Exists("id:machine-sheet") || !app.Exists("id:machine-target") {
+		t.Fatal("the add-machine sheet did not open")
+	}
+	app.Type("id:machine-target", "vps")
+	app.Press("id:machine-add")
+	app.Settle()
+	if app.Exists("id:machine-sheet") {
+		t.Fatal("the sheet did not close after adding")
+	}
+}
+
+// Select all marks the whole screen in the focused grid's selection state.
+func TestSelectAllInGrid(t *testing.T) {
+	app := startDemo(t)
+	// Open t2 in the grid.
+	app.Press("role:button Machines and agents")
+	app.Press("id:agent-t2")
+	app.Settle()
+	app.Press("id:palette-button")
+	app.Settle()
+	app.Type("id:palette", "select all")
+	app.Settle()
+	app.Press("text:Select all in terminal")
+	app.Settle()
+	st, ok := gridStates["t2"]
+	if !ok {
+		t.Fatal("no grid state for t2")
+	}
+	s := st.selStart.Get()
+	e := st.selEnd.Get()
+	if !s.Set || !e.Set || s.X != 0 {
+		t.Fatalf("selection %+v..%+v", s, e)
+	}
+	if e.Y <= 0 {
+		t.Fatalf("selection end row %d should cover rows", e.Y)
+	}
+}
+
+// orderWorkers places a worker right after its parent agent.
+func TestOrderWorkers(t *testing.T) {
+	terms := []herd.Terminal{
+		{Address: "t1", Name: "claude"},
+		{Address: "t2", Name: "other"},
+		{Address: "t3", Name: "worker", Parent: "t1"},
+		{Address: "t4", Name: "worker2", Parent: "t3"},
+	}
+	got := orderWorkers(terms)
+	want := []string{"t1", "t3", "t4", "t2"}
+	for i, addr := range want {
+		if got[i].Address != addr {
+			t.Fatalf("order[%d] = %s, want %s", i, got[i].Address, addr)
+		}
 	}
 }

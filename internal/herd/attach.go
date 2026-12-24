@@ -71,6 +71,14 @@ func (s *Store) syncPanes() {
 	}
 
 	s.Selected.Set(focusedAddr)
+	if focusedAddr != "" {
+		s.MarkSeen(focusedAddr)
+	}
+	// The peek overlay attaches its own agent too.
+	if peek := s.Peek.Get(); peek != "" {
+		want[peek] = true
+		s.MarkSeen(peek)
+	}
 
 	// Drop attaches no grid pane wants any more.
 	for addr := range s.atts {
