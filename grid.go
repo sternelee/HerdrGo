@@ -1,59 +1,92 @@
 package main
 
 // The terminal grid view: the attached screen drawn as monospace rows with
-// per-cell colours, and the keyboard wired to the program.
+// theme colours, scrollback above it, mouse selection, the keyboard wired
+// to the program and the clipboard wired to the screen.
 
 import (
+	"encoding/binary"
 	"strings"
+	"unicode/utf16"
 
 	"sternelee/herdr-go/internal/herd"
 	"sternelee/herdr-go/internal/term"
 
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/icons/lucide"
+	"github.com/nsgo-dev/nsgo/ui"
 )
 
 const (
-	termBg     uint32 = 0x0d1117
-	termFg     uint32 = 0xd6dde8
-	termCursor uint32 = 0x58a6ff
+	// scrollbackShown caps how many rows of history are drawn; the
+	// emulator keeps more.
+	scrollbackShown = 400
+	// Cell metrics for the 12pt line-height-17 grid, shared by layout
+	// and pointer math.
+	cellW = 7.8
+	cellH = 17.0
 )
 
-// gridView draws the open terminal. The whole view is rebuilt by the
-// caller's Dynamic whenever GridRev bumps, so it reads the screen as it is.
-func gridView(cx *core.Scope, store *herd.Store) core.Node {
-	store.GridRev.Get()
-	font := monoFont(cx)
-	ref := &core.Ref{}
-	screen := store.GridScreen()
+// TerminalGrid is the terminal component. Its Render runs once: the refs
+// and signals below live for the component's lifetime, while a Dynamic
+// rebuilds the rows whenever the emulator paints or the theme changes.
+type TerminalGrid struct {
+	Store *herd.Store
+	// Theme names the palette ("Auto", "Ink", …); nil means Auto.
+	Theme func() string
+	// Family is the monospace family (registered font or fallback).
+	Family string
+}
 
-	rows := []core.Node{
-		core.Text{
-			Content: "Attaching…",
-			Style:   core.Style{FontFamily: font, FontSize: 12, Color: core.RGB(termFg)},
-		},
-	}
-	if screen != nil {
-		rows = rows[:0]
-		for y := 0; y < screen.Rows; y++ {
-			row := screen.Row(y)
-			if row == nil {
-				continue
-			}
-			rows = append(rows, core.Text{
-				Spans:         rowSpans(row, screen, y),
-				NoFontScaling: true,
-				Style: core.Style{
-					FontFamily: font, FontSize: 12,
-					LineHeight: 17, LineHeightMultiple: 1,
-					Color: core.RGB(termFg), Background: core.RGB(termBg),
-				},
-				TestID: "term-row",
-			})
+// cellPos is a cell in the content grid: scrollback rows then visible ones.
+type cellPos struct {
+	X, Y int
+	Set  bool
+}
+
+func (g TerminalGrid) Render(cx *core.Scope) core.Node {
+	store := g.Store
+	font := g.Family
+	ref := &core.Ref{}
+	follow := core.NewSignal(cx, true)
+	selStart := core.NewSignal(cx, cellPos{})
+	selEnd := core.NewSignal(cx, cellPos{})
+
+	themeOf := func() TermTheme {
+		name := ""
+		if g.Theme != nil {
+			name = g.Theme()
 		}
+		return resolveTheme(cx, name)
+	}
+
+	scrollToBottom := func() {
+		ref.ScrollToEnd(false)
+		follow.Set(true)
+	}
+
+	// New output: follow the bottom when the user is already there.
+	core.Watch(cx, func() int { return store.GridRev.Get() }, func(int) {
+		if follow.Get() {
+			ref.ScrollToEnd(false)
+		}
+	})
+
+	selectText := func() string {
+		s, e := selStart.Get(), selEnd.Get()
+		if !s.Set || !e.Set || s == e {
+			return ""
+		}
+		screen := store.GridScreen()
+		if screen == nil {
+			return ""
+		}
+		a, b := orderCells(s, e)
+		return selectionText(screen, a, b)
 	}
 
 	return core.View{
-		Style:     core.Style{FlexGrow: 1, Background: core.RGB(termBg)},
+		Style:     core.Style{FlexGrow: 1},
 		TestID:    "grid",
 		Ref:       ref,
 		Focusable: func() bool { return true },
@@ -64,33 +97,352 @@ func gridView(cx *core.Scope, store *herd.Store) core.Node {
 			store.GridSize(float32(b.Size.Width), float32(b.Size.Height))
 		},
 		OnKeyDown: func(e core.KeyEvent) bool {
-			if e.Modifiers.Platform {
-				return false // leave the window's own shortcuts alone
+			mods := term.Mods{Shift: e.Modifiers.Shift, Ctrl: e.Modifiers.Control, Alt: e.Modifiers.Alt}
+
+			// The window's own shortcuts: copy the selection (or the
+			// screen), paste into it.
+			copyNow := func() {
+				if text := selectText(); text != "" {
+					copyTextToClipboard(cx, text)
+					return
+				}
+				copyTextToClipboard(cx, store.GridText())
 			}
-			store.GridInput(e.Key, term.Mods{Shift: e.Modifiers.Shift, Ctrl: e.Modifiers.Control, Alt: e.Modifiers.Alt})
+			pasteNow := func() {
+				readTextFromClipboard(cx, func(text string) {
+					if text != "" {
+						store.GridPaste(text)
+						scrollToBottom()
+					}
+				})
+			}
+			if e.Modifiers.Platform {
+				switch e.Key {
+				case "c":
+					copyNow()
+					return true
+				case "v":
+					pasteNow()
+					return true
+				}
+				return false
+			}
+			// Ctrl+Shift+C/V copy and paste on the platforms where Ctrl is
+			// the terminal's modifier.
+			if e.Modifiers.Control && e.Modifiers.Shift {
+				switch e.Key {
+				case "c":
+					copyNow()
+					return true
+				case "v":
+					pasteNow()
+					return true
+				}
+			}
+			// PageUp and PageDown walk the scrollback on the main screen;
+			// a full-screen program owns them.
+			screen := store.GridScreen()
+			if (e.Key == "pageup" || e.Key == "pagedown") && (screen == nil || !screen.Alt) {
+				h := core.Points(400)
+				if b, ok := ref.Bounds(); ok {
+					h = b.Size.Height
+				}
+				dy := h * 0.9
+				if e.Key == "pageup" {
+					dy = -dy
+				}
+				ref.ScrollBy(core.Point{Y: dy})
+				return true
+			}
+			if e.Key == "escape" {
+				selStart.Set(cellPos{})
+				selEnd.Set(cellPos{})
+			}
+			store.GridInput(e.Key, mods)
+			scrollToBottom()
 			return true
 		},
+		OnPress: func(core.PressEvent) { ref.Focus() },
+		OnMouseMove: func(ev core.MouseEvent) {
+			if ev.PressedButton != core.MouseButtonLeft || !selStart.Get().Set {
+				return
+			}
+			selEnd.Set(cellAt(ev.Position))
+		},
+		OnPressUp: func(ev core.PressEvent) {
+			if s, e := selStart.Get(), selEnd.Get(); s.Set && s == e {
+				// A click without a drag is no selection.
+				selStart.Set(cellPos{})
+				selEnd.Set(cellPos{})
+			}
+		},
 		Children: []core.Node{
-			core.Scroll{
-				Style: core.Style{FlexGrow: 1, Padding: core.All(6), Background: core.RGB(termBg)},
+			// A status strip when the attach is down or coming up.
+			core.Dynamic(func(cx *core.Scope) core.Node {
+				status := store.GridStatus()
+				if status == "attached" {
+					return core.View{Style: core.Style{Height: core.Pt(0)}}
+				}
+				msg := "Attaching…"
+				if status == "reconnecting" {
+					msg = "Connection lost — reconnecting…"
+				}
+				return core.View{
+					Style: core.Style{Padding: core.Symmetric(2, 8), Background: core.RGB(0x161b22)},
+					Children: []core.Node{core.Text{
+						Content: msg,
+						Style:   core.Style{FontSize: 11, Color: core.RGB(0xf0b429)},
+					}},
+				}
+			}),
+			core.View{
+				Style: core.Style{FlexGrow: 1},
 				Children: []core.Node{
-					core.View{Style: core.Style{Gap: 0, Background: core.RGB(termBg)}, Children: rows},
+					core.Scroll{
+						TestID: "grid-scroll",
+						Style:  core.Style{FlexGrow: 1, Padding: core.All(6)},
+						StyleFunc: func() core.Style {
+							th := themeOf()
+							return core.Style{FlexGrow: 1, Padding: core.All(6), Background: core.RGB(th.Bg)}
+						},
+						OnScroll: func(ev core.ScrollEvent) {
+							if ev.Stale {
+								return
+							}
+							// At the bottom within a line or so: follow new output.
+							dist := float32(ev.ContentSize.Height) - float32(ev.Size.Height) - float32(ev.Offset.Y)
+							follow.Set(dist < 24)
+						},
+						Children: []core.Node{
+							core.Dynamic(func(cx *core.Scope) core.Node {
+								store.GridRev.Get() // subscribe: repaint when the screen changes
+								th := themeOf()     // repaint when the theme changes
+								screen := store.GridScreen()
+								if screen == nil {
+									return core.Text{
+										Content: "Attaching…",
+										Style:   core.Style{FontFamily: font, FontSize: 12, Color: core.RGB(th.Fg)},
+									}
+								}
+								s0, s1 := selStart.Get(), selEnd.Get()
+								selActive := s0.Set && s1.Set && s0 != s1
+								if selActive {
+									s0, s1 = orderCells(s0, s1)
+								}
+								rows := make([]core.Node, 0, screen.Rows+64)
+								hist := scrollbackTail(screen)
+								total := len(hist) + screen.Rows
+								for idx := 0; idx < total; idx++ {
+									var line []term.Cell
+									if idx < len(hist) {
+										line = hist[idx]
+									} else {
+										line = screen.Row(idx - len(hist))
+									}
+									if line == nil {
+										continue
+									}
+									var sel *[2]int
+									if selActive && idx >= s0.Y && idx <= s1.Y {
+										from, to := 0, len(line)-1
+										if idx == s0.Y {
+											from = s0.X
+										}
+										if idx == s1.Y {
+											to = s1.X
+										}
+										if from <= to {
+											sel = &[2]int{from, to}
+										}
+									}
+									// Cursor is only on the visible grid.
+									visY := -1
+									if idx >= len(hist) {
+										visY = idx - len(hist)
+									}
+									rows = append(rows, rowNode(line, screen, visY, font, &th, sel))
+								}
+								return core.View{
+									Style: core.Style{Gap: 0, Background: core.RGB(th.Bg)},
+									// Pointer events on the content: positions are
+									// cell coordinates through scrollback + screen.
+									OnPressDown: func(ev core.PressEvent) {
+										ref.Focus()
+										if ev.Clicks == 2 {
+											word := wordSelection(screen, hist, cellAt(ev.Position))
+											selStart.Set(word[0])
+											selEnd.Set(word[1])
+											return
+										}
+										c := cellAt(ev.Position)
+										selStart.Set(c)
+										selEnd.Set(c)
+									},
+									OnPressUp: func(core.PressEvent) {
+										if s, e := selStart.Get(), selEnd.Get(); s.Set && s == e {
+											selStart.Set(cellPos{})
+											selEnd.Set(cellPos{})
+										}
+									},
+									Children: rows,
+								}
+							}),
+						},
+					},
+					// Jump back to the bottom while scrolled up.
+					core.Dynamic(func(cx *core.Scope) core.Node {
+						if follow.Get() {
+							return core.View{}
+						}
+						return core.View{
+							Style: core.Style{Position: core.Absolute, Right: core.Pt(14), Bottom: core.Pt(12)},
+							Children: []core.Node{ui.Button{
+								Text:    "Jump to bottom",
+								Icon:    lucide.ArrowDown,
+								Variant: ui.ButtonSecondary,
+								OnPress: scrollToBottom,
+								TestID:  "grid-bottom",
+							}},
+						}
+					}),
 				},
 			},
 		},
 	}
 }
 
-// runStyle is the style key a run is grouped by.
-type runStyle struct {
-	fg, bg uint32
-	bold   bool
-	italic bool
+// scrollbackTail is the most recent scrollback rows, capped for drawing.
+func scrollbackTail(screen *term.Screen) [][]term.Cell {
+	hist := screen.Scrollback
+	if len(hist) > scrollbackShown {
+		hist = hist[len(hist)-scrollbackShown:]
+	}
+	return hist
 }
 
-// rowSpans groups a row's cells into styled runs. The cursor cell is
-// drawn as a coloured block.
-func rowSpans(row []term.Cell, screen *term.Screen, y int) []core.Span {
+// cellAt maps a point in the content view to a content cell.
+func cellAt(p core.Point) cellPos {
+	x := int(float32(p.X) / cellW)
+	y := int(float32(p.Y) / cellH)
+	if x < 0 {
+		x = 0
+	}
+	if y < 0 {
+		y = 0
+	}
+	return cellPos{X: x, Y: y, Set: true}
+}
+
+// orderCells puts an unordered pair of selection ends in reading order.
+func orderCells(a, b cellPos) (cellPos, cellPos) {
+	if a.Y > b.Y || (a.Y == b.Y && a.X > b.X) {
+		return b, a
+	}
+	return a, b
+}
+
+// lineAt returns the cells of a content row.
+func lineAt(screen *term.Screen, hist [][]term.Cell, y int) []term.Cell {
+	if y < 0 {
+		return nil
+	}
+	if y < len(hist) {
+		return hist[y]
+	}
+	return screen.Row(y - len(hist))
+}
+
+// wordSelection finds the run of non-space cells around a click.
+func wordSelection(screen *term.Screen, hist [][]term.Cell, at cellPos) [2]cellPos {
+	line := lineAt(screen, hist, at.Y)
+	if line == nil {
+		return [2]cellPos{at, at}
+	}
+	blank := func(x int) bool {
+		if x < 0 || x >= len(line) {
+			return true
+		}
+		c := line[x]
+		return c.Rune == ' ' || c.Rune == 0
+	}
+	x := at.X
+	if x >= len(line) {
+		x = len(line) - 1
+	}
+	if blank(x) {
+		return [2]cellPos{at, at}
+	}
+	from, to := x, x
+	for from > 0 && !blank(from-1) {
+		from--
+	}
+	for to+1 < len(line) && !blank(to+1) {
+		to++
+	}
+	// A wide glyph's second half belongs with it.
+	if line[from].Width == 0 && from > 0 {
+		from--
+	}
+	return [2]cellPos{{X: from, Y: at.Y, Set: true}, {X: to, Y: at.Y, Set: true}}
+}
+
+// selectionText is the selected cells, each line's trailing spaces cut.
+func selectionText(screen *term.Screen, s, e cellPos) string {
+	hist := scrollbackTail(screen)
+	var out []string
+	for y := s.Y; y <= e.Y; y++ {
+		line := lineAt(screen, hist, y)
+		if line == nil {
+			continue
+		}
+		from, to := 0, len(line)-1
+		if y == s.Y {
+			from = s.X
+		}
+		if y == e.Y {
+			to = e.X
+		}
+		var b strings.Builder
+		for x := from; x <= to && x < len(line); x++ {
+			c := line[x]
+			if c.Width == 0 {
+				continue
+			}
+			b.WriteString(c.Text())
+		}
+		out = append(out, strings.TrimRight(b.String(), " "))
+	}
+	return strings.Join(out, "\n")
+}
+
+// rowNode draws one row of cells as a single monospace Text with spans.
+// y is the row in the visible grid, or -1 for a scrollback line.
+func rowNode(row []term.Cell, screen *term.Screen, y int, font string, th *TermTheme, sel *[2]int) core.Node {
+	return core.Text{
+		Spans:         rowSpans(row, screen, y, th, sel),
+		NoFontScaling: true,
+		Style: core.Style{
+			FontFamily: font, FontSize: 12,
+			LineHeight: 17, LineHeightMultiple: 1,
+			WhiteSpace: core.WhiteSpaceNoWrap,
+			Color:      core.RGB(th.Fg), Background: core.RGB(th.Bg),
+		},
+		TestID: "term-row",
+	}
+}
+
+// runStyle is the style key a run is grouped by.
+type runStyle struct {
+	fg, bg    uint32
+	bold      bool
+	italic    bool
+	underline bool
+	cursorBar bool
+}
+
+// rowSpans groups a row's cells into styled runs, resolves their colours
+// through the theme and draws the cursor and selection.
+func rowSpans(row []term.Cell, screen *term.Screen, y int, th *TermTheme, sel *[2]int) []core.Span {
 	var spans []core.Span
 	var cur strings.Builder
 	var curKey runStyle
@@ -105,32 +457,51 @@ func rowSpans(row []term.Cell, screen *term.Screen, y int) []core.Span {
 		if curKey.italic {
 			st.FontStyle = core.FontStyleItalic
 		}
+		if curKey.underline {
+			st.TextDecoration = core.TextDecorationUnderline
+		}
+		if curKey.cursorBar {
+			// A thin bar reads as an underline here.
+			st.TextDecoration = core.TextDecorationUnderline
+		}
 		spans = append(spans, core.Span{Content: cur.String(), Style: st})
 		cur.Reset()
 	}
+	pal := &th.ANSI
 	for x, cell := range row {
 		if cell.Width == 0 {
 			continue
 		}
-		fg, bg := termFg, termBg
-		if cell.Fg.Set {
-			fg = cell.Fg.RGB
+		fg, bg := th.Fg, th.Bg
+		if cell.Fg.IsSet() {
+			fg = cell.Fg.Resolve(pal)
 		}
-		if cell.Bg.Set {
-			bg = cell.Bg.RGB
+		if cell.Bg.IsSet() {
+			bg = cell.Bg.Resolve(pal)
 		}
 		if cell.Attr&term.Reverse != 0 {
 			fg, bg = bg, fg
 		}
-		if screen.CursorVisible && y == screen.CursorY && x == screen.CursorX {
-			// A block cursor: the cell's foreground becomes its background.
-			bg, fg = fg, termBg
+		if sel != nil && x >= sel[0] && x <= sel[1] {
+			bg = th.Selection
 		}
-		key := runStyle{fg: fg, bg: bg, bold: cell.Attr&term.Bold != 0, italic: cell.Attr&term.Italic != 0}
-		ch := string(cell.Rune)
-		if cell.Rune == 0 {
-			ch = " "
+		key := runStyle{
+			fg: fg, bg: bg,
+			bold:      cell.Attr&term.Bold != 0,
+			italic:    cell.Attr&term.Italic != 0,
+			underline: cell.Attr&term.Underline != 0,
 		}
+		if y >= 0 && screen.CursorVisible && y == screen.CursorY && x == screen.CursorX {
+			switch screen.CursorStyle {
+			case term.CursorUnderline:
+				key.underline = true
+			case term.CursorBar:
+				key.cursorBar = true
+			default: // block: the cell's colours swap
+				bg, fg = fg, th.Bg
+			}
+		}
+		ch := cell.Text()
 		if cur.Len() > 0 && key != curKey {
 			flush()
 		}
@@ -139,13 +510,17 @@ func rowSpans(row []term.Cell, screen *term.Screen, y int) []core.Span {
 	}
 	flush()
 	if len(spans) == 0 {
-		return []core.Span{{Content: " ", Style: core.Style{Color: core.RGB(termFg), Background: core.RGB(termBg)}}}
+		return []core.Span{{Content: " ", Style: core.Style{Color: core.RGB(th.Fg), Background: core.RGB(th.Bg)}}}
 	}
 	return spans
 }
 
-// monoFont is the platform's monospace family: what a terminal needs.
+// monoFont is the platform's monospace family: the embedded font when it
+// registered, else the system's.
 func monoFont(cx *core.Scope) string {
+	if f := registerFonts(cx); f != "" {
+		return f
+	}
 	switch cx.Env().OS() {
 	case core.OSMacOS, core.OSIOS:
 		return "Menlo"
@@ -155,4 +530,54 @@ func monoFont(cx *core.Scope) string {
 		return "monospace"
 	}
 	return "DejaVu Sans Mono"
+}
+
+// --- clipboard ---
+
+// clipboardText pulls plain text out of native clipboard items, whichever
+// format the platform puts it in.
+func clipboardText(items []core.ClipboardItem) string {
+	for _, item := range items {
+		for _, rep := range item.Representations {
+			switch rep.Type {
+			case "public.utf8-plain-text", "text/plain", "text/plain;charset=utf-8", "UTF8_STRING":
+				return string(rep.Data)
+			case "CF_UNICODETEXT":
+				return decodeUTF16(rep.Data)
+			}
+		}
+	}
+	return ""
+}
+
+func decodeUTF16(b []byte) string {
+	units := make([]uint16, 0, len(b)/2)
+	for len(b) >= 2 {
+		u := binary.LittleEndian.Uint16(b)
+		if u == 0 {
+			break
+		}
+		units = append(units, u)
+		b = b[2:]
+	}
+	return string(utf16.Decode(units))
+}
+
+func readTextFromClipboard(cx *core.Scope, done func(string)) {
+	cx.ReadClipboardItems(func(items []core.ClipboardItem, err error) {
+		if err != nil {
+			done("")
+			return
+		}
+		done(clipboardText(items))
+	})
+}
+
+func copyTextToClipboard(cx *core.Scope, text string) {
+	if text == "" {
+		return
+	}
+	cx.WriteClipboardItems([]core.ClipboardItem{{
+		Representations: []core.ClipboardRepresentation{{Type: "text/plain", Data: []byte(text)}},
+	}})
 }

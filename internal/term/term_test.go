@@ -45,13 +45,13 @@ func TestSGRColors(t *testing.T) {
 	p := NewParser(s)
 	p.Feed([]byte("\x1b[31mred\x1b[1;38;2;1;2;3mbold\x1b[0m plain"))
 	row := s.Row(0)
-	if !row[0].Fg.Set || row[0].Fg.RGB != 0xcd3131 {
+	if row[0].Fg.Kind != ColorANSI || row[0].Fg.Val != 1 {
 		t.Fatalf("red cell %+v", row[0])
 	}
-	if row[3].Attr&Bold == 0 || row[3].Fg.RGB != 0x010203 {
+	if row[3].Attr&Bold == 0 || row[3].Fg.Kind != ColorRGB || row[3].Fg.Val != 0x010203 {
 		t.Fatalf("bold truecolor cell %+v", row[3])
 	}
-	if row[8].Fg.Set {
+	if row[8].Fg.IsSet() {
 		t.Fatalf("plain cell should reset: %+v", row[8])
 	}
 }
@@ -110,5 +110,143 @@ func TestKeyBytes(t *testing.T) {
 	}
 	if got := string(KeyBytes("c", Mods{Ctrl: true, Alt: false}, false)); got != "\x03" {
 		t.Fatalf("ctrl+c %q", got)
+	}
+}
+
+func TestColonSGR(t *testing.T) {
+	s := NewScreen(20, 2)
+	p := NewParser(s)
+	// 38:2::r:g:b truecolour, 48:5:n indexed background, 4:3 curly underline,
+	// 4:0 turns underline off.
+	p.Feed([]byte("\x1b[38:2::10:20:30;48:5:196;4:3mA\x1b[4:0mB"))
+	row := s.Row(0)
+	if row[0].Fg.Kind != ColorRGB || row[0].Fg.Val != 0x0a141e {
+		t.Fatalf("fg %+v", row[0].Fg)
+	}
+	if row[0].Bg.Kind != ColorIndexed || row[0].Bg.Val != 196 {
+		t.Fatalf("bg %+v", row[0].Bg)
+	}
+	var pal [16]uint32
+	if row[0].Fg.Resolve(&pal) != 0x0a141e {
+		t.Fatal("truecolour resolve")
+	}
+	if row[0].Bg.Resolve(&pal) != 0xff0000 {
+		t.Fatalf("indexed 196 resolves to %06x", row[0].Bg.Resolve(&pal))
+	}
+	if row[0].Attr&Underline == 0 {
+		t.Fatal("no underline on A")
+	}
+	if row[1].Attr&Underline != 0 {
+		t.Fatal("underline not turned off on B")
+	}
+}
+
+func TestDECGraphics(t *testing.T) {
+	s := NewScreen(20, 3)
+	p := NewParser(s)
+	p.Feed([]byte("\x1b(0lqqk\nx  x\n\x1b(Bq"))
+	got := screenText(s)
+	// lqqk is ┌──┐, x is │, q after ESC ( B is a plain q
+	if !strings.Contains(got, "┌──┐") || !strings.Contains(got, "│  │") || !strings.Contains(got, "q") {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestCombiningMarks(t *testing.T) {
+	s := NewScreen(10, 1)
+	p := NewParser(s)
+	p.Feed([]byte("e\u0301x"))
+	row := s.Row(0)
+	if row[0].Text() != "e\u0301" {
+		t.Fatalf("cell %q", row[0].Text())
+	}
+	if len(row[0].Combining) != 1 || row[1].Text() != "x" {
+		t.Fatalf("combining %+v next %q", row[0].Combining, row[1].Text())
+	}
+}
+
+func TestWideGlyphOverwrite(t *testing.T) {
+	s := NewScreen(10, 1)
+	p := NewParser(s)
+	p.Feed([]byte("中文"))
+	row := s.Row(0)
+	if row[0].Width != 2 || row[1].Width != 0 || row[2].Rune != '文' {
+		t.Fatalf("wide layout %+v %+v %+v", row[0], row[1], row[2])
+	}
+	// Overwrite the second half of 中: the first half is cleared too.
+	p.Feed([]byte("\x1b[1;2Hx"))
+	row = s.Row(0)
+	if row[0].Rune != ' ' || row[0].Width != 1 || row[1].Rune != 'x' {
+		t.Fatalf("after overwrite %+v %+v", row[0], row[1])
+	}
+}
+
+func TestInsertModeAndREP(t *testing.T) {
+	s := NewScreen(10, 1)
+	p := NewParser(s)
+	p.Feed([]byte("abcd\x1b[1;2H\x1b[4hX\x1b[4l"))
+	if got := screenText(s); got != "aXbcd" {
+		t.Fatalf("insert mode %q", got)
+	}
+	s = NewScreen(10, 1)
+	p = NewParser(s)
+	p.Feed([]byte("-\x1b[3b"))
+	if got := screenText(s); got != "----" {
+		t.Fatalf("REP %q", got)
+	}
+}
+
+func TestTabStops(t *testing.T) {
+	s := NewScreen(30, 1)
+	p := NewParser(s)
+	p.Feed([]byte("a\tb"))
+	row := s.Row(0)
+	if row[1].Rune != ' ' || row[8].Rune != 'b' {
+		t.Fatalf("tab stop at %d: %q", row[8].Rune, screenText(s))
+	}
+	// Clear the stop at 16 only, then two tabs jump 8 then past 16 to 24.
+	p.Feed([]byte("\x1b[1;17H\x1b[0g\x1b[1;1H\t\t"))
+	if s.CursorX != 24 {
+		t.Fatalf("cursor at %d, want 24", s.CursorX)
+	}
+}
+
+func TestCursorStyleAndTitle(t *testing.T) {
+	s := NewScreen(10, 2)
+	p := NewParser(s)
+	p.Feed([]byte("\x1b[4 q\x1b]0;herdr — shell\x07"))
+	if s.CursorStyle != CursorUnderline {
+		t.Fatalf("cursor style %d", s.CursorStyle)
+	}
+	if s.Title != "herdr — shell" {
+		t.Fatalf("title %q", s.Title)
+	}
+}
+
+func TestSecondaryDAAndSoftReset(t *testing.T) {
+	s := NewScreen(10, 2)
+	p := NewParser(s)
+	p.Feed([]byte("\x1b[>c"))
+	if got := string(s.TakeReplies()); got != "\x1b[>0;1;0c" {
+		t.Fatalf("DA2 %q", got)
+	}
+	p.Feed([]byte("\x1b[?6h\x1b[31;1m\x1b[!p"))
+	if s.originMode || s.attr.flags != 0 || s.attr.fg.IsSet() {
+		t.Fatalf("soft reset left %+v origin=%v", s.attr, s.originMode)
+	}
+}
+
+func TestOriginModeClamps(t *testing.T) {
+	s := NewScreen(10, 5)
+	p := NewParser(s)
+	p.Feed([]byte("\x1b[2;4r\x1b[?6h\x1b[1;1HA"))
+	// A lands at the top of the scrolling region (row 1), not row 0.
+	if s.Row(0)[0].Rune == 'A' || s.Row(1)[0].Rune != 'A' {
+		t.Fatalf("origin mode put A at %d,%d", s.CursorX, s.CursorY)
+	}
+	// Moving up past the top clamps to the region.
+	p.Feed([]byte("\x1b[9A"))
+	if s.CursorY != 1 {
+		t.Fatalf("cursor escaped the region to row %d", s.CursorY)
 	}
 }

@@ -1,20 +1,81 @@
 package term
 
 // A terminal screen: a cell grid the parser paints into, and the escapes
-// an xterm takes. Enough of them for what herdr-core paints: cursor
-// movement, erasing, scrolling regions, insert/delete, SGR colours and
-// attributes, modes, the alternate screen, DEC line drawing and UTF-8.
+// an xterm takes: cursor movement, erasing, scrolling regions,
+// insert/delete, SGR colours and attributes (colon and semicolon forms),
+// modes, the alternate screen, charsets, UTF-8 and wide characters.
 
 import (
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
-// Color is an RGB colour; Set false is the theme's default.
+// ColorKind says what a colour names: the theme's default, one of the 16
+// ANSI colours (so a theme can remap them), an indexed 256-colour slot or
+// a true RGB value.
+type ColorKind uint8
+
+const (
+	ColorDefault ColorKind = iota
+	ColorANSI              // Val 0-15
+	ColorIndexed           // Val 0-255
+	ColorRGB               // Val 0xRRGGBB
+)
+
+// Color is a terminal colour, kept semantic until a theme resolves it.
 type Color struct {
-	RGB uint32
-	Set bool
+	Kind ColorKind
+	Val  uint32
+}
+
+// IsSet reports whether the colour names something, not the default.
+func (c Color) IsSet() bool { return c.Kind != ColorDefault }
+
+// Resolve turns a colour into RGB: palette is the theme's 16 ANSI colours,
+// used for the named ones and the first 16 indexed slots. A default
+// colour resolves to 0; the caller picks the theme's default.
+func (c Color) Resolve(palette *[16]uint32) uint32 {
+	switch c.Kind {
+	case ColorANSI:
+		if palette != nil {
+			return palette[c.Val&15]
+		}
+		return ansi16[c.Val&15]
+	case ColorIndexed:
+		return IndexedRGB(int(c.Val), palette)
+	case ColorRGB:
+		return c.Val
+	}
+	return 0
+}
+
+// IndexedRGB maps an indexed colour to its RGB, the 16 named ones from
+// palette when given.
+func IndexedRGB(n int, palette *[16]uint32) uint32 {
+	if n < 0 {
+		n = 0
+	}
+	if n < 16 {
+		if palette != nil {
+			return palette[n]
+		}
+		return ansi16[n]
+	}
+	if n < 232 {
+		n -= 16
+		levels := [6]uint32{0, 95, 135, 175, 215, 255}
+		r := levels[n/36]
+		g := levels[(n/6)%6]
+		b := levels[n%6]
+		return r<<16 | g<<8 | b
+	}
+	if n > 255 {
+		n = 255
+	}
+	g := uint32(8 + (n-232)*10)
+	return g<<16 | g<<8 | g
 }
 
 // Cell attribute bits.
@@ -30,11 +91,37 @@ const (
 // Cell is one glyph of the grid.
 type Cell struct {
 	Rune        rune
+	Combining   []rune // zero-width marks printed after the glyph
 	Fg, Bg      Color
 	Attr        uint8
 	Width       uint8 // 1 or 2; 0 is the second half of a wide glyph
 	Placeholder bool
 }
+
+// Text is the cell's glyph with its combining marks.
+func (c Cell) Text() string {
+	if c.Rune == 0 {
+		c.Rune = ' '
+	}
+	if len(c.Combining) == 0 {
+		return string(c.Rune)
+	}
+	var b strings.Builder
+	b.WriteRune(c.Rune)
+	for _, r := range c.Combining {
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// CursorStyle is the shape the cursor shows as.
+type CursorStyle uint8
+
+const (
+	CursorBlock CursorStyle = iota
+	CursorUnderline
+	CursorBar
+)
 
 // Screen is a terminal's state.
 type Screen struct {
@@ -44,6 +131,7 @@ type Screen struct {
 
 	CursorX, CursorY int
 	CursorVisible    bool
+	CursorStyle      CursorStyle
 	savedX, savedY   int
 	savedAttr        attr
 
@@ -61,6 +149,13 @@ type Screen struct {
 	BracketedPaste bool
 	AutoWrap       bool
 
+	insertMode bool
+	originMode bool
+	decCharset bool // G0 is DEC special graphics (ESC ( 0)
+	tabStops   []bool
+	lastRune   rune // for REP
+
+	Title   string
 	replies []byte
 }
 
@@ -84,7 +179,15 @@ func NewScreen(cols, rows int) *Screen {
 	}
 	s.lines = blankLines(cols, rows)
 	s.scrollTop, s.scrollBottom = 0, rows-1
+	s.resetTabs()
 	return s
+}
+
+func (s *Screen) resetTabs() {
+	s.tabStops = make([]bool, s.Cols)
+	for x := 8; x < s.Cols; x += 8 {
+		s.tabStops[x] = true
+	}
 }
 
 func blankLines(cols, rows int) [][]Cell {
@@ -108,8 +211,8 @@ func (s *Screen) blankCell() Cell {
 	return Cell{Rune: ' ', Width: 1, Bg: s.attr.bg}
 }
 
-// Resize reflows nothing: it keeps the top rows and resets the grid, as
-// xterm does for a size the scrollback was not captured at.
+// Resize keeps the top rows and resets the grid; the core repaints after
+// the resize frame, so nothing needs reflowing.
 func (s *Screen) Resize(cols, rows int) {
 	if cols <= 0 {
 		cols = 1
@@ -129,6 +232,7 @@ func (s *Screen) Resize(cols, rows int) {
 	s.lines = lines
 	s.Cols, s.Rows = cols, rows
 	s.scrollTop, s.scrollBottom = 0, rows-1
+	s.resetTabs()
 	s.cursorClamp()
 	s.pendingWrap = false
 }
@@ -140,6 +244,9 @@ func (s *Screen) Row(y int) []Cell {
 	}
 	return s.lines[y]
 }
+
+// Visible returns the visible grid.
+func (s *Screen) Visible() [][]Cell { return s.lines }
 
 // TakeReplies drains the bytes the screen owes the program (cursor
 // position reports, device attributes).
@@ -163,17 +270,42 @@ func (s *Screen) cursorClamp() {
 	if s.CursorX >= s.Cols {
 		s.CursorX = s.Cols - 1
 	}
-	if s.CursorY < 0 {
-		s.CursorY = 0
+	lo, hi := 0, s.Rows-1
+	if s.originMode {
+		lo, hi = s.scrollTop, s.scrollBottom
 	}
-	if s.CursorY >= s.Rows {
-		s.CursorY = s.Rows - 1
+	if s.CursorY < lo {
+		s.CursorY = lo
+	}
+	if s.CursorY > hi {
+		s.CursorY = hi
 	}
 }
 
 // --- printing ---
 
 func (s *Screen) put(r rune) {
+	if isCombining(r) {
+		// A zero-width mark joins the cell before the cursor.
+		x := s.CursorX - 1
+		if s.pendingWrap {
+			x = s.CursorX
+		}
+		if x >= 0 && s.CursorY < len(s.lines) && x < len(s.lines[s.CursorY]) {
+			line := s.lines[s.CursorY]
+			if line[x].Width == 0 && x > 0 {
+				x--
+			}
+			line[x].Combining = append(line[x].Combining, r)
+		}
+		return
+	}
+	if s.decCharset {
+		if mapped, ok := decGraphics[r]; ok {
+			r = mapped
+		}
+	}
+	s.lastRune = r
 	w := 1
 	if isWide(r) {
 		w = 2
@@ -185,7 +317,7 @@ func (s *Screen) put(r rune) {
 	}
 	if w == 2 && s.CursorX == s.Cols-1 {
 		if s.AutoWrap {
-			s.lines[s.CursorY][s.CursorX] = s.blankCell()
+			s.clearCell(s.lines[s.CursorY], s.CursorX)
 			s.CursorX = 0
 			s.lineFeed()
 		} else {
@@ -193,9 +325,20 @@ func (s *Screen) put(r rune) {
 		}
 	}
 	line := s.lines[s.CursorY]
-	// A wide glyph overwrites the second half it lands on, and vice versa.
-	if line[s.CursorX].Width == 0 && s.CursorX > 0 {
-		line[s.CursorX-1] = s.blankCell()
+	if s.insertMode {
+		w2 := w
+		if w2 > s.Cols-s.CursorX {
+			w2 = s.Cols - s.CursorX
+		}
+		copy(line[s.CursorX+w2:], line[s.CursorX:s.Cols-w2])
+		for x := s.CursorX; x < s.CursorX+w2; x++ {
+			line[x] = s.blankCell()
+		}
+	}
+	// Clear any wide pair the new glyph overlaps, both halves.
+	s.clearCell(line, s.CursorX)
+	if w == 2 && s.CursorX+1 < s.Cols {
+		s.clearCell(line, s.CursorX+1)
 	}
 	line[s.CursorX] = Cell{Rune: r, Width: uint8(w), Fg: s.attr.fg, Bg: s.attr.bg, Attr: s.attr.flags}
 	if w == 2 && s.CursorX+1 < s.Cols {
@@ -208,11 +351,57 @@ func (s *Screen) put(r rune) {
 	}
 }
 
+// clearCell blanks one cell and the other half of any wide glyph it is
+// part of, so no orphaned placeholder is left behind.
+func (s *Screen) clearCell(line []Cell, x int) {
+	if x < 0 || x >= len(line) {
+		return
+	}
+	c := line[x]
+	if c.Width == 0 && x > 0 {
+		line[x-1] = Cell{Rune: ' ', Width: 1, Bg: s.attr.bg}
+	}
+	if c.Width == 2 && x+1 < len(line) && line[x+1].Width == 0 {
+		line[x+1] = s.blankCell()
+	}
+	line[x] = s.blankCell()
+}
+
+// blankRange clears cells [x0, x1) with the current background, keeping
+// wide pairs whole.
+func (s *Screen) blankRange(line []Cell, x0, x1 int) {
+	if x0 < 0 {
+		x0 = 0
+	}
+	if x1 > len(line) {
+		x1 = len(line)
+	}
+	for x := x0; x < x1; x++ {
+		s.clearCell(line, x)
+	}
+}
+
 func isWide(r rune) bool {
 	return (r >= 0x1100 && r <= 0x115f) || (r >= 0x2e80 && r <= 0xa4cf) ||
 		(r >= 0xac00 && r <= 0xd7a3) || (r >= 0xf900 && r <= 0xfaff) ||
 		(r >= 0xfe30 && r <= 0xfe4f) || (r >= 0xff00 && r <= 0xff60) ||
 		(r >= 0xffe0 && r <= 0xffe6) || (r >= 0x20000 && r <= 0x3fffd)
+}
+
+func isCombining(r rune) bool {
+	if r == 0x200d || r == 0xfe0f || r == 0xfe0e {
+		return true
+	}
+	return unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r)
+}
+
+// decGraphics maps the DEC special graphics set (ESC ( 0) to box drawing.
+var decGraphics = map[rune]rune{
+	'`': '◆', 'a': '▒', 'b': '␉', 'c': '␌', 'd': '␍', 'e': '␊', 'f': '°',
+	'g': '±', 'h': '␤', 'i': '␋', 'j': '┘', 'k': '┐', 'l': '┌', 'm': '└',
+	'n': '┼', 'o': '⎺', 'p': '⎻', 'q': '─', 'r': '⎼', 's': '⎽', 't': '├',
+	'u': '┤', 'v': '┴', 'w': '┬', 'x': '│', 'y': '≤', 'z': '≥', '{': 'π',
+	'|': '≠', '}': '£', '~': '·',
 }
 
 func (s *Screen) lineFeed() {
@@ -238,10 +427,8 @@ func (s *Screen) scrollUp(n int) {
 	}
 	top, bottom := s.scrollTop, s.scrollBottom
 	if top == 0 && !s.Alt {
-		for i := 0; i < n; i++ {
-			if bottom-top+1 >= s.Rows {
-				s.Scrollback = append(s.Scrollback, s.lines[top])
-			}
+		for i := 0; i < n && i < bottom-top+1; i++ {
+			s.Scrollback = append(s.Scrollback, s.lines[top])
 		}
 		if len(s.Scrollback) > 2000 {
 			s.Scrollback = s.Scrollback[len(s.Scrollback)-2000:]
@@ -287,12 +474,13 @@ const (
 
 // Parser feeds bytes into a Screen.
 type Parser struct {
-	S      *Screen
-	state  escState
-	csi    []byte
-	osc    []byte
-	utf8   []byte
-	sawEsc bool
+	S     *Screen
+	state escState
+	csi   []byte
+	osc   []byte
+	utf8  []byte
+	// charset is the G0 designation byte being read (ESC ( x).
+	charset string
 }
 
 // NewParser makes a parser on a screen.
@@ -318,7 +506,6 @@ func (p *Parser) Feed(data []byte) {
 			} else if b >= 0x20 && b <= 0x3f {
 				p.csi = append(p.csi, b)
 			} else if b == '\n' || b == '\r' || b == 0x08 {
-				// C0 inside CSI is executed, as xterm does.
 				p.ground(b)
 			}
 		case stOSC:
@@ -343,8 +530,16 @@ func (p *Parser) Feed(data []byte) {
 				p.state = stOSC
 			}
 		case stCharSet:
+			p.charsetSelect(b)
 			p.state = stGround
 		}
+	}
+}
+
+func (p *Parser) charsetSelect(b byte) {
+	switch p.charset {
+	case "(":
+		p.S.decCharset = b == '0'
 	}
 }
 
@@ -376,18 +571,44 @@ func (p *Parser) ground(b byte) {
 			p.S.pendingWrap = false
 		}
 	case '\t':
-		x := (p.S.CursorX/8 + 1) * 8
-		if x >= p.S.Cols {
-			x = p.S.Cols - 1
-		}
-		p.S.CursorX = x
+		p.S.tabForward(1)
 	case 0x07:
 		// bell: nothing
+	case 0x0e: // SO: shift out, G1 — not used
+	case 0x0f: // SI: shift in, G0
 	default:
 		if b >= 0x20 {
 			p.S.put(rune(b))
 		}
 	}
+}
+
+func (s *Screen) tabForward(n int) {
+	for i := 0; i < n; i++ {
+		x := s.CursorX + 1
+		for x < s.Cols && !s.tabStops[x] {
+			x++
+		}
+		if x >= s.Cols {
+			x = s.Cols - 1
+		}
+		s.CursorX = x
+	}
+	s.pendingWrap = false
+}
+
+func (s *Screen) tabBackward(n int) {
+	for i := 0; i < n; i++ {
+		x := s.CursorX - 1
+		for x > 0 && !s.tabStops[x] {
+			x--
+		}
+		if x < 0 {
+			x = 0
+		}
+		s.CursorX = x
+	}
+	s.pendingWrap = false
 }
 
 func (p *Parser) esc(b byte) {
@@ -399,8 +620,13 @@ func (p *Parser) esc(b byte) {
 	case ']':
 		p.state = stOSC
 		p.osc = p.osc[:0]
-	case '(', ')', '*', '+', '#':
+	case '(', ')', '*', '+':
+		p.charset = string(b)
 		p.state = stCharSet
+	case '#':
+		// DEC line attributes (DECALN etc): ignored
+		p.state = stCharSet
+		p.charset = "#"
 	case '7':
 		p.S.saveCursor()
 	case '8':
@@ -412,11 +638,16 @@ func (p *Parser) esc(b byte) {
 		p.S.lineFeed()
 	case 'M':
 		p.S.reverseLineFeed()
+	case 'H':
+		if p.S.CursorX < len(p.S.tabStops) {
+			p.S.tabStops[p.S.CursorX] = true
+		}
 	case 'c':
-		// RIS: reset to a blank screen.
 		s := p.S
 		cols, rows := s.Cols, s.Rows
+		title := s.Title
 		*s = *NewScreen(cols, rows)
+		s.Title = title
 	case '=':
 		p.S.AppCursor = false
 	case '>':
@@ -425,9 +656,32 @@ func (p *Parser) esc(b byte) {
 }
 
 func (p *Parser) oscDispatch() {
-	s := string(p.osc)
-	// OSC 8 hyperlinks, 133/1337 markers, titles: not drawn yet.
-	_ = s
+	osc := string(p.osc)
+	cmd, rest, has := strings.Cut(osc, ";")
+	if !has {
+		return
+	}
+	switch cmd {
+	case "0", "2":
+		p.S.Title = sanitizeTitle(rest)
+	case "1":
+		// icon name: nothing
+	case "52":
+		// clipboard: not wired
+	}
+}
+
+func sanitizeTitle(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 0x20 && r != 0x7f {
+			b.WriteRune(r)
+		}
+	}
+	if len(b.String()) > 200 {
+		return b.String()[:200]
+	}
+	return b.String()
 }
 
 func (s *Screen) saveCursor() {
@@ -437,6 +691,50 @@ func (s *Screen) saveCursor() {
 func (s *Screen) restoreCursor() {
 	s.CursorX, s.CursorY, s.attr = s.savedX, s.savedY, s.savedAttr
 	s.cursorClamp()
+}
+
+// param is one SGR/CSI parameter: its leading number and the colon
+// sub-parameters, such as 38:2::255:0:0 or 4:3.
+type param struct {
+	main int
+	sub  []int
+}
+
+func parseParams(body string) []param {
+	if body == "" {
+		return nil
+	}
+	groups := strings.Split(body, ";")
+	out := make([]param, 0, len(groups))
+	for _, g := range groups {
+		parts := strings.Split(g, ":")
+		parse := func(s string) int {
+			if s == "" {
+				return -1
+			}
+			n, err := strconv.Atoi(s)
+			if err != nil {
+				return 0
+			}
+			return n
+		}
+		pr := param{main: parse(parts[0])}
+		if len(parts) > 1 {
+			pr.sub = make([]int, 0, len(parts)-1)
+			for _, part := range parts[1:] {
+				pr.sub = append(pr.sub, parse(part))
+			}
+		}
+		out = append(out, pr)
+	}
+	return out
+}
+
+func pnum(ps []param, i, def int) int {
+	if i < len(ps) && ps[i].main > 0 {
+		return ps[i].main
+	}
+	return def
 }
 
 // csiDispatch runs one CSI sequence.
@@ -449,34 +747,17 @@ func (p *Parser) csiDispatch() {
 	final := seq[len(seq)-1]
 	body := seq[:len(seq)-1]
 	priv := byte(0)
-	if len(body) > 0 && (body[0] == '?' || body[0] == '>' || body[0] == '!') {
+	if len(body) > 0 && (body[0] == '?' || body[0] == '>' || body[0] == '!' || body[0] == '=') {
 		priv = body[0]
 		body = body[1:]
 	}
-	// a param list "a;b;c", empty meaning its default.
-	parts := strings.Split(body, ";")
-	nums := make([]int, len(parts))
-	for i, part := range parts {
-		if part == "" {
-			nums[i] = -1
-			continue
-		}
-		n, err := strconv.Atoi(part)
-		if err != nil {
-			n = 0
-		}
-		nums[i] = n
+	// A DECSCUSR is "Ps SP q": keep the space marker.
+	sp := strings.HasSuffix(body, " ")
+	if sp {
+		body = strings.TrimSuffix(body, " ")
 	}
-	num := func(i, def int) int {
-		if i < len(nums) && nums[i] > 0 {
-			return nums[i]
-		}
-		return def
-	}
-	flag := func(i int) bool {
-		return i < len(nums) && nums[i] > 0
-	}
-	_ = flag
+	ps := parseParams(body)
+	num := func(i, def int) int { return pnum(ps, i, def) }
 
 	switch final {
 	case 'A':
@@ -496,11 +777,19 @@ func (p *Parser) csiDispatch() {
 	case 'G', '`':
 		s.CursorX = num(0, 1) - 1
 	case 'd':
-		s.CursorY = num(0, 1) - 1
+		row := num(0, 1) - 1
+		if s.originMode {
+			row += s.scrollTop
+		}
+		s.CursorY = row
 	case 'H', 'f':
-		s.CursorY = num(0, 1) - 1
-		if len(nums) > 1 {
-			s.CursorX = num(1, 1) - 1
+		row := num(0, 1) - 1
+		if s.originMode {
+			row += s.scrollTop
+		}
+		s.CursorY = row
+		if len(ps) > 1 {
+			s.CursorX = pnum(ps, 1, 1) - 1
 		} else {
 			s.CursorX = 0
 		}
@@ -522,11 +811,33 @@ func (p *Parser) csiDispatch() {
 		s.scrollUp(num(0, 1))
 	case 'T':
 		s.scrollDown(num(0, 1))
+	case 'I':
+		s.tabForward(num(0, 1))
+	case 'Z':
+		s.tabBackward(num(0, 1))
+	case 'b':
+		// REP: repeat the last printed glyph n times.
+		if s.lastRune != 0 {
+			for i := 0; i < num(0, 1); i++ {
+				s.put(s.lastRune)
+			}
+		}
+	case 'g':
+		switch num(0, 0) {
+		case 0:
+			if s.CursorX < len(s.tabStops) {
+				s.tabStops[s.CursorX] = false
+			}
+		case 3:
+			for i := range s.tabStops {
+				s.tabStops[i] = false
+			}
+		}
 	case 'r':
 		top := num(0, 1) - 1
 		bottom := s.Rows - 1
-		if len(nums) > 1 && nums[1] > 0 {
-			bottom = nums[1] - 1
+		if len(ps) > 1 && ps[1].main > 0 {
+			bottom = ps[1].main - 1
 		}
 		if top < 0 {
 			top = 0
@@ -536,28 +847,71 @@ func (p *Parser) csiDispatch() {
 		}
 		if top < bottom {
 			s.scrollTop, s.scrollBottom = top, bottom
-			s.CursorX, s.CursorY = 0, top
+			if s.originMode {
+				s.CursorX, s.CursorY = 0, s.scrollTop
+			} else {
+				s.CursorX, s.CursorY = 0, 0
+			}
 		}
 	case 's':
 		s.saveCursor()
 	case 'u':
 		s.restoreCursor()
 	case 'm':
-		s.sgr(nums)
+		s.sgr(ps)
 	case 'h':
-		s.setModes(priv, nums, true)
+		s.setModes(priv, ps, true)
 	case 'l':
-		s.setModes(priv, nums, false)
+		s.setModes(priv, ps, false)
+	case 'p':
+		if priv == '!' {
+			s.softReset()
+		}
 	case 'n':
 		if num(0, 0) == 6 {
 			s.reply("\x1b[" + strconv.Itoa(s.CursorY+1) + ";" + strconv.Itoa(s.CursorX+1) + "R")
 		}
 	case 'c':
-		if priv == 0 {
+		if priv == '>' {
+			s.reply("\x1b[>0;1;0c")
+		} else if priv == 0 {
 			s.reply("\x1b[?62;22c")
+		}
+	case 'q':
+		if sp {
+			s.setCursorStyle(num(0, 0))
 		}
 	}
 	s.cursorClamp()
+	s.pendingWrap = false
+}
+
+func (s *Screen) setCursorStyle(n int) {
+	switch n {
+	case 0, 1:
+		s.CursorStyle = CursorBlock
+		if n == 1 {
+			s.CursorVisible = true
+		}
+	case 2:
+		s.CursorStyle = CursorBlock
+	case 3, 4:
+		s.CursorStyle = CursorUnderline
+	case 5, 6:
+		s.CursorStyle = CursorBar
+	}
+}
+
+// softReset is DECSTR (CSI ! p): modes and attributes back to defaults.
+func (s *Screen) softReset() {
+	s.attr = attr{}
+	s.insertMode, s.originMode = false, false
+	s.AutoWrap = true
+	s.AppCursor = false
+	s.scrollTop, s.scrollBottom = 0, s.Rows-1
+	s.CursorVisible = true
+	s.CursorStyle = CursorBlock
+	s.decCharset = false
 	s.pendingWrap = false
 }
 
@@ -587,17 +941,11 @@ func (s *Screen) eraseLine(mode int) {
 	line := s.lines[s.CursorY]
 	switch mode {
 	case 0:
-		for x := s.CursorX; x < s.Cols; x++ {
-			line[x] = s.blankCell()
-		}
+		s.blankRange(line, s.CursorX, s.Cols)
 	case 1:
-		for x := 0; x <= s.CursorX && x < s.Cols; x++ {
-			line[x] = s.blankCell()
-		}
+		s.blankRange(line, 0, s.CursorX+1)
 	case 2:
-		for x := 0; x < s.Cols; x++ {
-			line[x] = s.blankCell()
-		}
+		s.blankRange(line, 0, s.Cols)
 	}
 }
 
@@ -634,9 +982,17 @@ func (s *Screen) insertChars(n int) {
 	if n > s.Cols-s.CursorX {
 		n = s.Cols - s.CursorX
 	}
+	// Keep a wide glyph from being split at the insertion point.
+	if s.CursorX > 0 && line[s.CursorX].Width == 0 {
+		s.clearCell(line, s.CursorX)
+	}
 	copy(line[s.CursorX+n:], line[s.CursorX:s.Cols-n])
 	for x := s.CursorX; x < s.CursorX+n; x++ {
 		line[x] = s.blankCell()
+	}
+	// A wide glyph pushed off the end loses both halves.
+	if line[s.Cols-1].Width == 2 {
+		line[s.Cols-1] = s.blankCell()
 	}
 }
 
@@ -644,6 +1000,9 @@ func (s *Screen) deleteChars(n int) {
 	line := s.lines[s.CursorY]
 	if n > s.Cols-s.CursorX {
 		n = s.Cols - s.CursorX
+	}
+	if s.CursorX > 0 && line[s.CursorX].Width == 0 {
+		s.clearCell(line, s.CursorX)
 	}
 	copy(line[s.CursorX:], line[s.CursorX+n:])
 	for x := s.Cols - n; x < s.Cols; x++ {
@@ -653,13 +1012,12 @@ func (s *Screen) deleteChars(n int) {
 
 func (s *Screen) eraseChars(n int) {
 	line := s.lines[s.CursorY]
-	for x := s.CursorX; x < s.CursorX+n && x < s.Cols; x++ {
-		line[x] = s.blankCell()
-	}
+	s.blankRange(line, s.CursorX, s.CursorX+n)
 }
 
-func (s *Screen) setModes(priv byte, nums []int, on bool) {
-	for _, n := range nums {
+func (s *Screen) setModes(priv byte, ps []param, on bool) {
+	for _, pr := range ps {
+		n := pr.main
 		if n <= 0 {
 			continue
 		}
@@ -669,6 +1027,9 @@ func (s *Screen) setModes(priv byte, nums []int, on bool) {
 				s.CursorVisible = on
 			case 1:
 				s.AppCursor = on
+			case 6:
+				s.originMode = on
+				s.CursorX, s.CursorY = 0, s.scrollTop
 			case 7:
 				s.AutoWrap = on
 			case 2004:
@@ -687,32 +1048,52 @@ func (s *Screen) setModes(priv byte, nums []int, on bool) {
 					s.cursorClamp()
 				}
 			}
+		} else if priv == 0 {
+			switch n {
+			case 4:
+				s.insertMode = on
+			}
 		}
 	}
 }
 
-// sgr applies a Select Graphic Rendition list.
-func (s *Screen) sgr(nums []int) {
-	if len(nums) == 0 {
-		nums = []int{0}
+// sgr applies a Select Graphic Rendition list, in the semicolon and colon
+// forms xterm accepts.
+func (s *Screen) sgr(ps []param) {
+	if len(ps) == 0 {
+		s.attr = attr{}
+		return
 	}
-	for i := 0; i < len(nums); i++ {
-		n := nums[i]
-		switch {
-		case n == 0 || n == -1:
+	setFg := func(c Color) { s.attr.fg = c }
+	setBg := func(c Color) { s.attr.bg = c }
+	for i := 0; i < len(ps); i++ {
+		pr := ps[i]
+		n := pr.main
+		if n <= 0 {
 			s.attr = attr{}
+			continue
+		}
+		switch {
 		case n == 1:
 			s.attr.flags |= Bold
 		case n == 2:
 			s.attr.flags |= Dim
 		case n == 3:
 			s.attr.flags |= Italic
-		case n == 4 || n == 21:
-			s.attr.flags |= Underline
+		case n == 4:
+			// 4:0 off; 4:2 double, 4:3 curly, 4:4 dotted, 4:5 dashed all
+			// draw as an underline here.
+			if len(pr.sub) > 0 && pr.sub[0] == 0 {
+				s.attr.flags &^= Underline
+			} else {
+				s.attr.flags |= Underline
+			}
 		case n == 7:
 			s.attr.flags |= Reverse
 		case n == 9:
 			s.attr.flags |= Strike
+		case n == 21:
+			s.attr.flags |= Underline
 		case n == 22:
 			s.attr.flags &^= Bold | Dim
 		case n == 23:
@@ -724,49 +1105,65 @@ func (s *Screen) sgr(nums []int) {
 		case n == 29:
 			s.attr.flags &^= Strike
 		case n >= 30 && n <= 37:
-			s.attr.fg = Color{RGB: ansi16[n-30], Set: true}
+			setFg(Color{Kind: ColorANSI, Val: uint32(n - 30)})
 		case n == 39:
-			s.attr.fg = Color{}
+			setFg(Color{})
 		case n >= 40 && n <= 47:
-			s.attr.bg = Color{RGB: ansi16[n-40], Set: true}
+			setBg(Color{Kind: ColorANSI, Val: uint32(n - 40)})
 		case n == 49:
-			s.attr.bg = Color{}
+			setBg(Color{})
 		case n >= 90 && n <= 97:
-			s.attr.fg = Color{RGB: ansi16[n-90+8], Set: true}
+			setFg(Color{Kind: ColorANSI, Val: uint32(n - 90 + 8)})
 		case n >= 100 && n <= 107:
-			s.attr.bg = Color{RGB: ansi16[n-100+8], Set: true}
+			setBg(Color{Kind: ColorANSI, Val: uint32(n - 100 + 8)})
 		case n == 38 || n == 48:
 			isFg := n == 38
-			if i+1 >= len(nums) {
-				break
+			var c Color
+			var ok bool
+			// Colon form: 38:5:n or 38:2[:cs]:r:g:b.
+			if len(pr.sub) > 0 {
+				switch pr.sub[0] {
+				case 5:
+					if len(pr.sub) >= 2 {
+						c, ok = Color{Kind: ColorIndexed, Val: uint32(clamp8(pr.sub[1]))}, true
+					}
+				case 2:
+					// The colours are the last three values: an optional
+					// colour-space field sits between 2 and them.
+					if len(pr.sub) >= 4 {
+						vals := pr.sub[len(pr.sub)-3:]
+						c, ok = Color{Kind: ColorRGB, Val: packRGB(vals[0], vals[1], vals[2])}, true
+					}
+				}
+			} else if i+1 < len(ps) {
+				switch ps[i+1].main {
+				case 5:
+					if i+2 < len(ps) {
+						c, ok = Color{Kind: ColorIndexed, Val: uint32(clamp8(ps[i+2].main))}, true
+					}
+					i += 2
+				case 2:
+					if i+4 < len(ps) {
+						c, ok = Color{Kind: ColorRGB, Val: packRGB(ps[i+2].main, ps[i+3].main, ps[i+4].main)}, true
+					}
+					i += 4
+				default:
+					i++
+				}
 			}
-			switch nums[i+1] {
-			case 5:
-				if i+2 < len(nums) {
-					c := Color{RGB: color256(nums[i+2]), Set: true}
-					if isFg {
-						s.attr.fg = c
-					} else {
-						s.attr.bg = c
-					}
+			if ok {
+				if isFg {
+					setFg(c)
+				} else {
+					setBg(c)
 				}
-				i += 2
-			case 2:
-				if i+4 < len(nums) {
-					rgb := uint32(clamp8(nums[i+2]))<<16 | uint32(clamp8(nums[i+3]))<<8 | uint32(clamp8(nums[i+4]))
-					c := Color{RGB: rgb, Set: true}
-					if isFg {
-						s.attr.fg = c
-					} else {
-						s.attr.bg = c
-					}
-				}
-				i += 4
-			default:
-				i++
 			}
 		}
 	}
+}
+
+func packRGB(r, g, b int) uint32 {
+	return uint32(clamp8(r))<<16 | uint32(clamp8(g))<<8 | uint32(clamp8(b))
 }
 
 func clamp8(n int) int {
@@ -783,27 +1180,4 @@ func clamp8(n int) int {
 var ansi16 = [16]uint32{
 	0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5,
 	0x666666, 0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xffffff,
-}
-
-// color256 maps an indexed colour to its RGB.
-func color256(n int) uint32 {
-	if n < 0 {
-		n = 0
-	}
-	if n < 16 {
-		return ansi16[n]
-	}
-	if n < 232 {
-		n -= 16
-		levels := [6]uint32{0, 95, 135, 175, 215, 255}
-		r := levels[n/36]
-		g := levels[(n/6)%6]
-		b := levels[n%6]
-		return r<<16 | g<<8 | b
-	}
-	if n > 255 {
-		n = 255
-	}
-	g := uint32(8 + (n-232)*10)
-	return g<<16 | g<<8 | g
 }

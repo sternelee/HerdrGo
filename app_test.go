@@ -1,16 +1,28 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"sternelee/herdr-go/internal/hc"
 
 	"github.com/nsgo-dev/nsgo/nsgotest"
 )
 
 // TestMain gives the platform the main thread under nsgo test -target.
 func TestMain(m *testing.M) { nsgotest.Main(m) }
+
+// startDemo starts the app in demo mode, remote off.
+func startDemo(t *testing.T) *nsgotest.App {
+	t.Helper()
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	return nsgotest.Start(t, Root)
+}
 
 // The demo herd stands in with no core: machines in the sidebar, one
 // agent open, its transcript on screen.
@@ -69,15 +81,13 @@ func TestLiveUI(t *testing.T) {
 	// first agent row, and the live screen comes in.
 	app.Press("role:button Machines and agents")
 	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agents") })
-	var row string
-	for _, id := range []string{"agent-t10p", "agent-t10q"} {
-		if app.Exists("id:" + id) {
-			row = "id:" + id
-			break
-		}
+	addr := firstLiveTerminal(t)
+	if addr == "" {
+		t.Skip("no live terminal in this core's list")
 	}
-	if row == "" {
-		t.Skip("no known live terminal in this core's list")
+	row := "id:agent-" + addr
+	if !app.Exists(row) {
+		t.Skipf("the terminal %s is not in the sidebar", addr)
 	}
 	app.Press(row)
 	t.Logf("opened %s", row)
@@ -96,5 +106,57 @@ func TestLiveUI(t *testing.T) {
 		if strings.Contains(s, "pi-bunny") || strings.Contains(s, "➜") {
 			t.Logf("screen row: %q", s)
 		}
+	}
+}
+
+// firstLiveTerminal asks the real core for its first live terminal's
+// address, or "" when there is none.
+func firstLiveTerminal(t *testing.T) string {
+	t.Helper()
+	sock := hc.SocketPath()
+	if sock == "" {
+		return ""
+	}
+	done := make(chan string, 1)
+	var c *hc.Client
+	c = hc.NewClient(hc.Handler{
+		Result: func(method string, result json.RawMessage, errText string) {
+			if method != "terminal.list" {
+				return
+			}
+			var reply struct {
+				Terminals []hc.Terminal `json:"terminals"`
+			}
+			if errText == "" && json.Unmarshal(result, &reply) == nil {
+				for _, term := range reply.Terminals {
+					if term.Live() && term.Address != "" {
+						select {
+						case done <- term.Address:
+						default:
+						}
+						return
+					}
+				}
+			}
+			select {
+			case done <- "":
+			default:
+			}
+		},
+		StateChanged: func(st hc.State, why string) {
+			if st == hc.StateReady {
+				c.Call("terminal.list", map[string]any{"all": false})
+			}
+		},
+	})
+	if err := c.Start(sock, ""); err != nil {
+		return ""
+	}
+	defer c.Stop()
+	select {
+	case addr := <-done:
+		return addr
+	case <-time.After(3 * time.Second):
+		return ""
 	}
 }

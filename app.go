@@ -16,17 +16,20 @@ import (
 
 // Root is the app's first screen.
 func Root(cx *core.Scope) core.Node {
+	registerFonts(cx)
 	store := herd.NewStore(cx)
 	store.Connect()
 	go startRemote()
 	draft := core.NewSignal(cx, "")
+	theme := core.NewSignal(cx, "Auto")
+	settingsOpen := core.NewSignal(cx, false)
 	if cx.Env().Idiom() == core.IdiomWatch {
 		return watchRoot(cx, store, draft)
 	}
 	// Narrow windows (phones) open with the sidebar folded; the header's
 	// toggle brings the herd forward.
 	sidebarOpen := core.NewSignal(cx, cx.Env().Window().Width >= 700)
-	return ui.SidebarShell{
+	shell := ui.SidebarShell{
 		Sidebar: []core.Node{agentsSidebar(cx, store, func() {
 			if cx.Env().Window().Width < 700 {
 				sidebarOpen.Set(false)
@@ -38,12 +41,65 @@ func Root(cx *core.Scope) core.Node {
 		},
 		ToggleLabel: "Machines and agents",
 		Header: []core.Node{
-			headerRow(cx, store, draft),
+			headerRow(cx, store, draft, theme, settingsOpen),
 		},
 		Content: []core.Node{
-			mainPane(cx, store, draft),
+			mainPane(cx, store, draft, theme),
 		},
 	}
+	return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
+		shell,
+		settingsSheet(cx, theme, settingsOpen),
+	}}
+}
+
+// settingsSheet picks the terminal's colours.
+func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal[bool]) core.Node {
+	opts := make([]ui.Option[string], 0, len(uiThemeNames()))
+	for _, name := range uiThemeNames() {
+		opts = append(opts, ui.Option[string]{Value: name, Label: name})
+	}
+	c := ui.ColorsOf(cx)
+	return ui.Sheet{
+		Open:    open.Get,
+		OnClose: func() { open.Set(false) },
+		Label:   "Settings",
+		TestID:  "settings-sheet",
+		Children: []core.Node{
+			core.Text{Content: "Terminal theme", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+			ui.Select[string]{
+				Label:   "Theme",
+				TestID:  "theme-select",
+				Options: opts,
+				Value:   theme.Get,
+				OnChange: func(v string) {
+					theme.Set(v)
+				},
+			},
+			core.Text{
+				ContentFunc: func() string {
+					return "Preset: " + theme.Get() + " — follows the window on Auto."
+				},
+				Style: core.Style{FontSize: 12, Color: c.Muted()},
+			},
+		},
+	}
+}
+
+// terminalGrid is the one grid component for this store, kept across
+// rebuilds so its scroll position, refs and follow state survive.
+var terminalGrids = map[*herd.Store]*TerminalGrid{}
+
+var gridThemes = map[*herd.Store]func() string{}
+var gridFonts = map[*herd.Store]string{}
+
+func getTerminalGrid(store *herd.Store) *TerminalGrid {
+	if g, ok := terminalGrids[store]; ok {
+		return g
+	}
+	g := &TerminalGrid{Store: store, Theme: gridThemes[store], Family: gridFonts[store]}
+	terminalGrids[store] = g
+	return g
 }
 
 // watchRoot is the round-screen version: one agent at a time, its
@@ -202,10 +258,29 @@ func machineColor(cx *core.Scope, m herd.Machine) core.Color {
 func terminalName(store *herd.Store, addr string) string {
 	for _, t := range store.Terminals.Get() {
 		if t.Address == addr {
+			// An explicit name wins; otherwise the program's own name
+			// ("Claude Code", "Shell"), not the prompt-like title.
+			if t.Name != "" {
+				return t.Name
+			}
+			if p := terminalProgram(t); p.Name != "" {
+				return p.Name
+			}
 			return t.DisplayName()
 		}
 	}
 	return addr
+}
+
+func terminalGlyph(store *herd.Store, addr string) *core.SVG {
+	for _, t := range store.Terminals.Get() {
+		if t.Address == addr {
+			if g := terminalProgram(t).Glyph; g != nil {
+				return g()
+			}
+		}
+	}
+	return nil
 }
 
 func terminalStatus(store *herd.Store, addr string) string {
@@ -249,8 +324,10 @@ func statusColorOf(cx *core.Scope, word string) core.Color {
 }
 
 // headerRow names the open agent and keeps the sidebar toggle.
-func headerRow(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) core.Node {
+func headerRow(cx *core.Scope, store *herd.Store, draft *core.Signal[string], theme *core.Signal[string], settingsOpen *core.Signal[bool]) core.Node {
 	_ = draft
+	_ = theme
+	narrow := cx.Env().Window().Width < 700
 	return hStack(core.Style{Gap: 12, AlignItems: core.AlignCenter, FlexGrow: 1}, []core.Node{
 		core.Text{
 			ContentFunc: func() string { return openName(store) },
@@ -269,9 +346,29 @@ func headerRow(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) co
 			TestID:  "grid-toggle",
 		},
 		ui.Button{
-			Text:    "New",
+			TextFunc: func() string {
+				if narrow {
+					return ""
+				}
+				return "New"
+			},
+			Label:   "New agent",
 			Icon:    lucide.Plus,
 			OnPress: func() { store.NewAgent("shell", "") },
+		},
+		ui.Button{
+			TextFunc: func() string {
+				if narrow {
+					return ""
+				}
+				return "Theme"
+			},
+			Label:  "Theme",
+			Icon:   lucide.Palette,
+			TestID: "theme-button",
+			OnPress: func() {
+				settingsOpen.Set(true)
+			},
 		},
 	})
 }
@@ -281,15 +378,25 @@ func openName(store *herd.Store) string {
 	if addr == "" {
 		return "Herdr"
 	}
-	return terminalName(store, addr) + "  ·  " + terminalStatus(store, addr)
+	name := terminalName(store, addr)
+	if title := store.GridTitle(); store.Grid.Get() && title != "" {
+		name = title
+	}
+	return name + "  ·  " + terminalStatus(store, addr)
 }
 
 // mainPane is the open agent: its live terminal grid, or its transcript
 // with the composer, depending on the toggle and the platform.
-func mainPane(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) core.Node {
+func mainPane(cx *core.Scope, store *herd.Store, draft *core.Signal[string], theme *core.Signal[string]) core.Node {
+	gridThemes[store] = theme.Get
+	gridFonts[store] = monoFont(cx)
+	if g, ok := terminalGrids[store]; ok {
+		g.Theme = theme.Get
+		g.Family = gridFonts[store]
+	}
 	return core.Dynamic(func(cx *core.Scope) core.Node {
 		if store.Grid.Get() {
-			return gridView(cx, store)
+			return getTerminalGrid(store).Render(cx)
 		}
 		return core.View{Style: core.Style{FlexGrow: 1, Direction: core.Row}, Children: []core.Node{
 			core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(12), Gap: 8}, Children: []core.Node{

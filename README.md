@@ -12,11 +12,16 @@ machines, agents and conversations — to the phone in your pocket.
 - **Workspaces** — agents grouped by the folder they run in, the blocked
   ones counted.
 - **Terminal** — the real thing: a framed attach to herdr-core and an
-  xterm-style emulator (cursor, scroll regions, SGR 16/256/truecolour,
-  alternate screen, UTF-8, wide characters) drawn as monospace rows with
-  per-cell colours. The keyboard belongs to the program (arrows in SS3 when
-  it asked, Ctrl chords, bracketed paste); resizing the window resizes the
-  program.
+  xterm-style emulator (cursor styles, scroll regions, SGR 16/256/truecolour
+  in semicolon and colon forms, alternate screen, DEC line drawing,
+  combining marks, UTF-8, wide characters, insert/origin mode, tab stops)
+  drawn in the bundled **JetBrains Mono** with per-cell colours from a
+  **theme** (Auto, Ink, Paper, Solarized Dark/Light, Nord, Dracula) and
+  scrollback you can wheel or PageUp/PageDown through. Mouse drag selects
+  text, double-click selects a word, Cmd/Ctrl+Shift+C copies and V pastes
+  (bracketed when the program asked), Esc clears the selection. Programs
+  are named and glyphed from their process (`Claude Code`, `Codex`,
+  `Shell`, `lazygit`, `SSH`…). A dropped attach reconnects by itself.
 - **Conversation** — or the same screen as a transcript: your `❯` lines,
   its prose, fenced code as cards, `⏺` tool calls, `⎿` output. One
   composer with `/` commands. The header toggles between the two.
@@ -60,7 +65,8 @@ nsgo test                      # the UI, headless (HERDR_DEMO=1 stands in)
 | `remote.go` | the relay agent and the LAN endpoint, started at boot |
 | `internal/hc/` | herdr-core's protocol: socket discovery, JSON-RPC, the frame codec |
 | `internal/herd/` | the app's state as signals; the transcript parser; the live attach; the demo herd |
-| `internal/term/` | the terminal emulator: the VT parser, the cell grid, key encoding |
+| `internal/term/` | the terminal emulator: the VT parser, the cell grid, semantic colours, key encoding |
+| `theme.go`, `fonts.go`, `programs.go` | terminal palettes, the embedded font, program names and glyphs |
 | `internal/relay/` | the relay agent (outbound WSS, `wopen`↔core bridge, credit), the LAN bridge, pairing |
 
 ## Phone pairing
