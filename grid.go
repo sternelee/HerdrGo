@@ -27,15 +27,42 @@ const (
 	cellH = 17.0
 )
 
-// TerminalGrid is the terminal component. Its Render runs once: the refs
-// and signals below live for the component's lifetime, while a Dynamic
-// rebuilds the rows whenever the emulator paints or the theme changes.
+// TerminalGrid is one terminal pane's component, keyed by the terminal
+// address. Its Render may run again when the tab tree rebuilds; the refs
+// and signals below live in gridStates so scroll position, follow and the
+// selection survive.
 type TerminalGrid struct {
 	Store *herd.Store
+	// Address is the terminal this pane shows.
+	Address string
 	// Theme names the palette ("Auto", "Ink", …); nil means Auto.
 	Theme func() string
 	// Family is the monospace family (registered font or fallback).
 	Family string
+}
+
+// gridState is one pane's persistent state.
+type gridState struct {
+	follow   *core.Signal[bool]
+	selStart *core.Signal[cellPos]
+	selEnd   *core.Signal[cellPos]
+	ref      *core.Ref
+}
+
+var gridStates = map[string]*gridState{}
+
+func paneState(cx *core.Scope, address string) *gridState {
+	if st, ok := gridStates[address]; ok {
+		return st
+	}
+	st := &gridState{
+		follow:   core.NewSignal(cx, true),
+		selStart: core.NewSignal(cx, cellPos{}),
+		selEnd:   core.NewSignal(cx, cellPos{}),
+		ref:      &core.Ref{},
+	}
+	gridStates[address] = st
+	return st
 }
 
 // cellPos is a cell in the content grid: scrollback rows then visible ones.
@@ -46,11 +73,13 @@ type cellPos struct {
 
 func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 	store := g.Store
+	address := g.Address
 	font := g.Family
-	ref := &core.Ref{}
-	follow := core.NewSignal(cx, true)
-	selStart := core.NewSignal(cx, cellPos{})
-	selEnd := core.NewSignal(cx, cellPos{})
+	st := paneState(cx, address)
+	ref := st.ref
+	follow := st.follow
+	selStart := st.selStart
+	selEnd := st.selEnd
 
 	themeOf := func() TermTheme {
 		name := ""
@@ -77,7 +106,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 		if !s.Set || !e.Set || s == e {
 			return ""
 		}
-		screen := store.GridScreen()
+		screen := store.GridScreen(address)
 		if screen == nil {
 			return ""
 		}
@@ -94,7 +123,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 			if !ref.HoldsFocus() {
 				ref.Focus()
 			}
-			store.GridSize(float32(b.Size.Width), float32(b.Size.Height))
+			store.GridSize(address, float32(b.Size.Width), float32(b.Size.Height))
 		},
 		OnKeyDown: func(e core.KeyEvent) bool {
 			mods := term.Mods{Shift: e.Modifiers.Shift, Ctrl: e.Modifiers.Control, Alt: e.Modifiers.Alt}
@@ -106,12 +135,12 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 					copyTextToClipboard(cx, text)
 					return
 				}
-				copyTextToClipboard(cx, store.GridText())
+				copyTextToClipboard(cx, store.GridText(address))
 			}
 			pasteNow := func() {
 				readTextFromClipboard(cx, func(text string) {
 					if text != "" {
-						store.GridPaste(text)
+						store.GridPaste(address, text)
 						scrollToBottom()
 					}
 				})
@@ -141,7 +170,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 			}
 			// PageUp and PageDown walk the scrollback on the main screen;
 			// a full-screen program owns them.
-			screen := store.GridScreen()
+			screen := store.GridScreen(address)
 			if (e.Key == "pageup" || e.Key == "pagedown") && (screen == nil || !screen.Alt) {
 				h := core.Points(400)
 				if b, ok := ref.Bounds(); ok {
@@ -158,7 +187,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 				selStart.Set(cellPos{})
 				selEnd.Set(cellPos{})
 			}
-			store.GridInput(e.Key, mods)
+			store.GridInput(address, e.Key, mods)
 			scrollToBottom()
 			return true
 		},
@@ -179,7 +208,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 		Children: []core.Node{
 			// A status strip when the attach is down or coming up.
 			core.Dynamic(func(cx *core.Scope) core.Node {
-				status := store.GridStatus()
+				status := store.GridStatus(address)
 				if status == "attached" {
 					return core.View{Style: core.Style{Height: core.Pt(0)}}
 				}
@@ -217,7 +246,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 							core.Dynamic(func(cx *core.Scope) core.Node {
 								store.GridRev.Get() // subscribe: repaint when the screen changes
 								th := themeOf()     // repaint when the theme changes
-								screen := store.GridScreen()
+								screen := store.GridScreen(address)
 								if screen == nil {
 									return core.Text{
 										Content: "Attaching…",

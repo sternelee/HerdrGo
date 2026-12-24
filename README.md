@@ -11,6 +11,14 @@ machines, agents and conversations — to the phone in your pocket.
   status dot: blocked in red, working in amber, done in green.
 - **Workspaces** — agents grouped by the folder they run in, the blocked
   ones counted.
+- **Tabs and split panes** — a tab strip over a tree of splits: split right
+  or down, drag the dividers (double-click halves), zoom a pane, close it,
+  or flip any pane between the terminal grid and the agent transcript. Every
+  pane attaches its terminal live, so a split shows both screens at once.
+- **Command palette** — ⌘⇧P / Ctrl+Shift+P (or the Commands button): every
+  action, agent, tab and terminal theme, fuzzy-matched; ⌘T, ⌘D, ⌘W, ⌘N, ⌘B…
+  bound as shortcuts (Ctrl+Shift on Windows/Linux where Control belongs to
+  the terminal).
 - **Terminal** — the real thing: a framed attach to herdr-core and an
   xterm-style emulator (cursor styles, scroll regions, SGR 16/256/truecolour
   in semicolon and colon forms, alternate screen, DEC line drawing,
@@ -61,10 +69,11 @@ nsgo test                      # the UI, headless (HERDR_DEMO=1 stands in)
 
 | file | what |
 |---|---|
-| `app.go` | the app: the sidebar, the conversation, the composer, the watch's round screen |
+| `app.go` | the app: the sidebar, header, composer, settings, the watch's round screen |
+| `panes.go`, `palette.go` | the tab strip and split-pane tree, the command palette and shortcuts |
 | `remote.go` | the relay agent and the LAN endpoint, started at boot |
 | `internal/hc/` | herdr-core's protocol: socket discovery, JSON-RPC, the frame codec |
-| `internal/herd/` | the app's state as signals; the transcript parser; the live attach; the demo herd |
+| `internal/herd/` | the app's state as signals; the layout (tabs + splits); the transcript parser; the live attaches; the demo herd |
 | `internal/term/` | the terminal emulator: the VT parser, the cell grid, semantic colours, key encoding |
 | `theme.go`, `fonts.go`, `programs.go` | terminal palettes, the embedded font, program names and glyphs |
 | `internal/relay/` | the relay agent (outbound WSS, `wopen`↔core bridge, credit), the LAN bridge, pairing |

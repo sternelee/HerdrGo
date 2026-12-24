@@ -1,5 +1,6 @@
 // Command HerdrGo is the Herdr desktop client, in NSGo: machines and
-// agents in a sidebar, one agent's conversation beside it.
+// agents in a sidebar, a workspace of tabs and split panes beside it, and
+// a command palette over everything.
 package main
 
 import (
@@ -16,6 +17,10 @@ import (
 
 // Root is the app's first screen.
 func Root(cx *core.Scope) core.Node {
+	// One app per process in production; tests start several in a row, so
+	// the per-pane state maps start fresh with each root.
+	gridStates = map[string]*gridState{}
+	splitStates = map[string]*splitState{}
 	registerFonts(cx)
 	store := herd.NewStore(cx)
 	store.Connect()
@@ -23,12 +28,15 @@ func Root(cx *core.Scope) core.Node {
 	draft := core.NewSignal(cx, "")
 	theme := core.NewSignal(cx, "Auto")
 	settingsOpen := core.NewSignal(cx, false)
+	paletteOpen := core.NewSignal(cx, false)
 	if cx.Env().Idiom() == core.IdiomWatch {
 		return watchRoot(cx, store, draft)
 	}
 	// Narrow windows (phones) open with the sidebar folded; the header's
 	// toggle brings the herd forward.
 	sidebarOpen := core.NewSignal(cx, cx.Env().Window().Width >= 700)
+	bindShortcuts(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, draft)
+
 	shell := ui.SidebarShell{
 		Sidebar: []core.Node{agentsSidebar(cx, store, func() {
 			if cx.Env().Window().Width < 700 {
@@ -41,110 +49,213 @@ func Root(cx *core.Scope) core.Node {
 		},
 		ToggleLabel: "Machines and agents",
 		Header: []core.Node{
-			headerRow(cx, store, draft, theme, settingsOpen),
+			headerColumn(cx, store, draft, settingsOpen, paletteOpen, sidebarOpen),
 		},
 		Content: []core.Node{
-			mainPane(cx, store, draft, theme),
+			contentArea(cx, store, theme, draft),
 		},
 	}
 	return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
 		shell,
 		settingsSheet(cx, theme, settingsOpen),
+		palette(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen),
 	}}
 }
 
-// settingsSheet picks the terminal's colours.
-func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal[bool]) core.Node {
-	opts := make([]ui.Option[string], 0, len(uiThemeNames()))
-	for _, name := range uiThemeNames() {
-		opts = append(opts, ui.Option[string]{Value: name, Label: name})
-	}
-	c := ui.ColorsOf(cx)
-	return ui.Sheet{
-		Open:    open.Get,
-		OnClose: func() { open.Set(false) },
-		Label:   "Settings",
-		TestID:  "settings-sheet",
-		Children: []core.Node{
-			core.Text{Content: "Terminal theme", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
-			ui.Select[string]{
-				Label:   "Theme",
-				TestID:  "theme-select",
-				Options: opts,
-				Value:   theme.Get,
-				OnChange: func(v string) {
-					theme.Set(v)
-				},
-			},
-			core.Text{
-				ContentFunc: func() string {
-					return "Preset: " + theme.Get() + " — follows the window on Auto."
-				},
-				Style: core.Style{FontSize: 12, Color: c.Muted()},
-			},
-		},
-	}
+// headerColumn is the title row over the tab strip.
+func headerColumn(cx *core.Scope, store *herd.Store, draft *core.Signal[string], settingsOpen, paletteOpen, sidebarOpen *core.Signal[bool]) core.Node {
+	return core.View{Style: core.Style{Gap: 4}, Children: []core.Node{
+		headerRow(cx, store, draft, settingsOpen, paletteOpen, sidebarOpen),
+		core.Dynamic(func(cx *core.Scope) core.Node {
+			store.Layout.Version.Get()
+			return tabStrip(cx, store)
+		}),
+	}}
 }
 
-// terminalGrid is the one grid component for this store, kept across
-// rebuilds so its scroll position, refs and follow state survive.
-var terminalGrids = map[*herd.Store]*TerminalGrid{}
-
-var gridThemes = map[*herd.Store]func() string{}
-var gridFonts = map[*herd.Store]string{}
-
-func getTerminalGrid(store *herd.Store) *TerminalGrid {
-	if g, ok := terminalGrids[store]; ok {
-		return g
-	}
-	g := &TerminalGrid{Store: store, Theme: gridThemes[store], Family: gridFonts[store]}
-	terminalGrids[store] = g
-	return g
+// contentArea is the active tab's split tree, rebuilt when the layout
+// changes.
+func contentArea(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string]) core.Node {
+	return core.Dynamic(func(cx *core.Scope) core.Node {
+		store.Layout.Version.Get()
+		return workspaceView(cx, store, theme, draft)
+	})
 }
 
-// watchRoot is the round-screen version: one agent at a time, its
-// transcript, a compact composer.
-func watchRoot(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) core.Node {
-	c := ui.ColorsOf(cx)
-	return core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(8), Gap: 6,
-		PaddingEnv: core.EnvAll(core.EnvSafeArea)}, Children: []core.Node{
+// headerRow names the open agent and holds the window's commands.
+func headerRow(cx *core.Scope, store *herd.Store, draft *core.Signal[string], settingsOpen, paletteOpen, sidebarOpen *core.Signal[bool]) core.Node {
+	_ = draft
+	_ = settingsOpen
+	narrow := cx.Env().Window().Width < 700
+	label := func(wide string) string {
+		if narrow {
+			return ""
+		}
+		return wide
+	}
+	return hStack(core.Style{Gap: 10, AlignItems: core.AlignCenter, FlexGrow: 1}, []core.Node{
 		core.Text{
 			ContentFunc: func() string { return openName(store) },
-			Style:       core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: c.Text()},
+			Style:       core.Style{FontSize: 17, FontWeight: core.FontWeightSemibold, FlexGrow: 1, FlexShrink: core.Shrink(1)},
 			TestID:      "open-name",
 		},
-		core.Scroll{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
-			core.View{Style: core.Style{Gap: 4}, Children: transcriptRows(cx, store)},
-		}},
-		composer(cx, store, draft),
-	}}
+		ui.Button{
+			Icon: lucide.Search, Label: "Command palette", Variant: ui.ButtonGhost,
+			Text: label("Commands"), TestID: "palette-button", Shortcut: shortcutLabel("palette"),
+			OnPress: func() { paletteOpen.Set(true) },
+		},
+		ui.Button{
+			Icon: lucide.Plus, Label: "New agent", Variant: ui.ButtonGhost,
+			Text: label("New"), TestID: "new-agent",
+			OnPress: func() { store.NewAgent("shell", "") },
+		},
+		ui.Button{
+			Icon: lucide.Palette, Label: "Theme", Variant: ui.ButtonGhost,
+			Text: label("Theme"), TestID: "theme-button",
+			OnPress: func() { settingsOpen.Set(true) },
+		},
+	})
 }
 
-// transcriptRows builds the transcript's rows as plain children, for the
-// small screens where a recycled list is overkill.
-func transcriptRows(cx *core.Scope, store *herd.Store) []core.Node {
-	blocks := store.Blocks.Get()
-	nodes := make([]core.Node, 0, len(blocks))
-	for i, b := range blocks {
-		nodes = append(nodes, blockRow(cx, b, i))
+// openName is the active pane's terminal, or "Herdr".
+func openName(store *herd.Store) string {
+	store.Layout.Version.Get() // tracked: the header follows the layout
+	if tab := store.Layout.ActiveTab(); tab != nil {
+		if _, p := herd.FindPane(tab, tab.Focus); p != nil && p.Address != "" {
+			return terminalName(store, p.Address) + "  ·  " + terminalStatus(store, p.Address)
+		}
 	}
-	return nodes
+	if addr := store.Selected.Get(); addr != "" {
+		return terminalName(store, addr)
+	}
+	return "Herdr"
+}
+
+// bindShortcuts installs the window's global keys: mod is Command on
+// Apple platforms and Control elsewhere, with Shift on letters where
+// Control is the terminal's own modifier, as gorex does it.
+func bindShortcuts(cx *core.Scope, store *herd.Store, theme *core.Signal[string], paletteOpen, settingsOpen, sidebarOpen *core.Signal[bool], draft *core.Signal[string]) {
+	for key, fn := range shortcutTable(store, theme, paletteOpen, settingsOpen, sidebarOpen) {
+		fn := fn
+		cx.OnKey(key, fn)
+	}
+}
+
+func shortcutTable(store *herd.Store, theme *core.Signal[string], paletteOpen, settingsOpen, sidebarOpen *core.Signal[bool]) map[string]func() {
+	focusID := func() string {
+		if tab := store.Layout.ActiveTab(); tab != nil {
+			return tab.Focus
+		}
+		return ""
+	}
+	return map[string]func(){
+		shortcutKey("palette"): func() { paletteOpen.Set(true) },
+		shortcutKey("newtab"):  store.NewTab,
+		shortcutKey("closetab"): func() {
+			store.CloseTab(store.Layout.Active)
+		},
+		shortcutKey("closePane"): func() { store.ClosePane(focusID()) },
+		shortcutKey("splitRight"): func() {
+			store.SplitFocused(false)
+		},
+		shortcutKey("splitDown"): func() { store.SplitFocused(true) },
+		shortcutKey("zoom"):      func() { store.ToggleZoom(focusID()) },
+		shortcutKey("chat"):      func() { store.TogglePaneChat(focusID()) },
+		shortcutKey("newAgent"):  func() { store.NewAgent("shell", "") },
+		shortcutKey("refresh"):   func() { store.Refresh() },
+		shortcutKey("sidebar"):   func() { sidebarOpen.Set(!sidebarOpen.Get()) },
+		shortcutKey("settings"):  func() { settingsOpen.Set(true) },
+		"mod+1":                  func() { store.SetActiveTab(0) },
+		"mod+2":                  func() { store.SetActiveTab(1) },
+		"mod+3":                  func() { store.SetActiveTab(2) },
+		"mod+4":                  func() { store.SetActiveTab(3) },
+		"mod+5":                  func() { store.SetActiveTab(4) },
+		"mod+6":                  func() { store.SetActiveTab(5) },
+		"mod+7":                  func() { store.SetActiveTab(6) },
+		"mod+8":                  func() { store.SetActiveTab(7) },
+		"mod+9":                  func() { store.SetActiveTab(8) },
+	}
+}
+
+// The canonical shortcut per action: "mod" on Apple, Control+Shift on
+// the others. Both forms are accepted in the palette's labels.
+func shortcutDefs() map[string]struct{ apple, other, label string } {
+	return map[string]struct{ apple, other, label string }{
+		"palette":    {"mod+shift+p", "ctrl+shift+p", "⇧⌘P / Ctrl+Shift+P"},
+		"newtab":     {"mod+t", "ctrl+shift+t", "⌘T / Ctrl+Shift+T"},
+		"closetab":   {"mod+shift+w", "ctrl+shift+alt+w", "⇧⌘W"},
+		"closePane":  {"mod+w", "ctrl+shift+w", "⌘W / Ctrl+Shift+W"},
+		"splitRight": {"mod+d", "ctrl+shift+d", "⌘D / Ctrl+Shift+D"},
+		"splitDown":  {"mod+shift+d", "ctrl+shift+e", "⇧⌘D / Ctrl+Shift+E"},
+		"zoom":       {"mod+shift+return", "ctrl+shift+return", "⇧⌘↩ / Ctrl+Shift+Return"},
+		"chat":       {"mod+e", "ctrl+shift+a", "⌘E"},
+		"newAgent":   {"mod+n", "ctrl+shift+n", "⌘N"},
+		"refresh":    {"mod+r", "ctrl+shift+r", "⌘R"},
+		"sidebar":    {"mod+b", "ctrl+shift+b", "⌘B"},
+		"settings":   {"mod+comma", "ctrl+shift+comma", "⌘,"},
+	}
+}
+
+func isApple(cx *core.Scope) bool {
+	switch cx.Env().OS() {
+	case core.OSMacOS, core.OSIOS:
+		return true
+	}
+	return false
+}
+
+// shortcutKey resolves one action's key for this platform.
+func shortcutKey(action string) string {
+	return shortcutFor(action, hostIsApple())
+}
+
+// hostIsApple is fixed at process start: the platform never changes.
+var hostIsApple = func() bool {
+	// Root's cx isn't available here; the OS from Go's runtime matches
+	// NSGo's.
+	return goosIsApple()
+}
+
+func shortcutFor(action string, apple bool) string {
+	d, ok := shortcutDefs()[action]
+	if !ok {
+		return ""
+	}
+	if apple {
+		return d.apple
+	}
+	return d.other
+}
+
+// shortcutLabel is what the palette shows beside the action.
+func shortcutLabel(action string) string {
+	if d, ok := shortcutDefs()[action]; ok {
+		return d.label
+	}
+	return ""
+}
+
+// hStack is a row of children with a gap, in a column by default.
+func hStack(style core.Style, children []core.Node) core.Node {
+	style.Direction = core.Row
+	return core.View{Style: style, Children: children}
 }
 
 // agentsSidebar is the machines and agents list.
-func agentsSidebar(cx *core.Scope, store *herd.Store, onOpened func()) core.Node {
+func agentsSidebar(cx *core.Scope, store *herd.Store, onPicked func()) core.Node {
 	return ui.Sidebar{
 		SectionsFunc: func() []ui.SidebarSection { return sections(cx, store) },
 		Selected: func() string {
-			if addr := store.Selected.Get(); addr != "" {
-				return "agent:" + addr
+			addr := store.Selected.Get()
+			if addr == "" {
+				return ""
 			}
-			return ""
+			return "agent:" + addr
 		},
 		OnSelect: func(id string) {
 			if after, ok := strings.CutPrefix(id, "agent:"); ok {
 				store.Select(after)
-				onOpened()
+				onPicked()
 			}
 		},
 		TestID: "agents",
@@ -196,6 +307,7 @@ func sections(cx *core.Scope, store *herd.Store) []ui.SidebarSection {
 			items = append(items, ui.SidebarItem{
 				ID:               "agent:" + addr,
 				TextFunc:         func() string { return terminalName(store, addr) },
+				Icon:             func() *core.SVG { return terminalGlyph(store, addr) },
 				SubtitleFunc:     func() string { return terminalStatus(store, addr) },
 				SubtitleIcon:     lucide.Bot,
 				SubtitleIconTint: func() core.Color { return statusColor(cx, store, addr) },
@@ -323,88 +435,66 @@ func statusColorOf(cx *core.Scope, word string) core.Color {
 	return c.Muted()
 }
 
-// headerRow names the open agent and keeps the sidebar toggle.
-func headerRow(cx *core.Scope, store *herd.Store, draft *core.Signal[string], theme *core.Signal[string], settingsOpen *core.Signal[bool]) core.Node {
-	_ = draft
-	_ = theme
-	narrow := cx.Env().Window().Width < 700
-	return hStack(core.Style{Gap: 12, AlignItems: core.AlignCenter, FlexGrow: 1}, []core.Node{
+// settingsSheet picks the terminal's colours.
+func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal[bool]) core.Node {
+	opts := make([]ui.Option[string], 0, len(uiThemeNames()))
+	for _, name := range uiThemeNames() {
+		opts = append(opts, ui.Option[string]{Value: name, Label: name})
+	}
+	c := ui.ColorsOf(cx)
+	return ui.Sheet{
+		Open:    open.Get,
+		OnClose: func() { open.Set(false) },
+		Label:   "Settings",
+		TestID:  "settings-sheet",
+		Children: []core.Node{
+			core.Text{Content: "Terminal theme", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+			ui.Select[string]{
+				Label:   "Theme",
+				TestID:  "theme-select",
+				Options: opts,
+				Value:   theme.Get,
+				OnChange: func(v string) {
+					theme.Set(v)
+				},
+			},
+			core.Text{
+				ContentFunc: func() string {
+					return "Preset: " + theme.Get() + " — follows the window on Auto."
+				},
+				Style: core.Style{FontSize: 12, Color: c.Muted()},
+			},
+		},
+	}
+}
+
+// watchRoot is the round-screen version: one agent at a time, its
+// transcript, a compact composer.
+func watchRoot(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) core.Node {
+	c := ui.ColorsOf(cx)
+	return core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(8), Gap: 6,
+		PaddingEnv: core.EnvAll(core.EnvSafeArea)}, Children: []core.Node{
 		core.Text{
 			ContentFunc: func() string { return openName(store) },
-			Style:       core.Style{FontSize: 17, FontWeight: core.FontWeightSemibold, FlexGrow: 1},
+			Style:       core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: c.Text()},
 			TestID:      "open-name",
 		},
-		ui.Button{
-			TextFunc: func() string {
-				if store.Grid.Get() {
-					return "Chat"
-				}
-				return "Terminal"
-			},
-			Icon:    lucide.Terminal,
-			OnPress: store.ToggleGrid,
-			TestID:  "grid-toggle",
-		},
-		ui.Button{
-			TextFunc: func() string {
-				if narrow {
-					return ""
-				}
-				return "New"
-			},
-			Label:   "New agent",
-			Icon:    lucide.Plus,
-			OnPress: func() { store.NewAgent("shell", "") },
-		},
-		ui.Button{
-			TextFunc: func() string {
-				if narrow {
-					return ""
-				}
-				return "Theme"
-			},
-			Label:  "Theme",
-			Icon:   lucide.Palette,
-			TestID: "theme-button",
-			OnPress: func() {
-				settingsOpen.Set(true)
-			},
-		},
-	})
+		core.Scroll{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
+			core.View{Style: core.Style{Gap: 4}, Children: transcriptRows(cx, store)},
+		}},
+		composer(cx, store, draft),
+	}}
 }
 
-func openName(store *herd.Store) string {
-	addr := store.Selected.Get()
-	if addr == "" {
-		return "Herdr"
+// transcriptRows builds the transcript's rows as plain children, for the
+// small screens where a recycled list is overkill.
+func transcriptRows(cx *core.Scope, store *herd.Store) []core.Node {
+	blocks := store.Blocks.Get()
+	nodes := make([]core.Node, 0, len(blocks))
+	for i, b := range blocks {
+		nodes = append(nodes, blockRow(cx, b, i))
 	}
-	name := terminalName(store, addr)
-	if title := store.GridTitle(); store.Grid.Get() && title != "" {
-		name = title
-	}
-	return name + "  ·  " + terminalStatus(store, addr)
-}
-
-// mainPane is the open agent: its live terminal grid, or its transcript
-// with the composer, depending on the toggle and the platform.
-func mainPane(cx *core.Scope, store *herd.Store, draft *core.Signal[string], theme *core.Signal[string]) core.Node {
-	gridThemes[store] = theme.Get
-	gridFonts[store] = monoFont(cx)
-	if g, ok := terminalGrids[store]; ok {
-		g.Theme = theme.Get
-		g.Family = gridFonts[store]
-	}
-	return core.Dynamic(func(cx *core.Scope) core.Node {
-		if store.Grid.Get() {
-			return getTerminalGrid(store).Render(cx)
-		}
-		return core.View{Style: core.Style{FlexGrow: 1, Direction: core.Row}, Children: []core.Node{
-			core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(12), Gap: 8}, Children: []core.Node{
-				transcript(cx, store),
-				composer(cx, store, draft),
-			}},
-		}}
-	})
+	return nodes
 }
 
 // transcript is the open agent's screen as a conversation.
@@ -509,12 +599,6 @@ func composer(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) cor
 			Disabled: func() bool { return store.Selected.Get() == "" },
 		},
 	})
-}
-
-// hStack is a row of children with a gap, in a column by default.
-func hStack(style core.Style, children []core.Node) core.Node {
-	style.Direction = core.Row
-	return core.View{Style: style, Children: children}
 }
 
 func main() { nsgo.Run(Root) }

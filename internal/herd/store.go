@@ -47,19 +47,16 @@ type Store struct {
 	// Age is a monotonically growing revision of the transcript, so rows
 	// can key on it.
 	Age *core.Signal[int]
-	// Grid is true when the open agent shows as a terminal grid rather
-	// than as a transcript.
-	Grid *core.Signal[bool]
-	// GridRev bumps whenever the grid changes.
+	// GridRev bumps whenever any grid paints.
 	GridRev *core.Signal[int]
-
-	// Grid is the attached terminal's screen; only touched on the engine
-	// goroutine, and the grid's revision via GridRev.
-	// (Screen reads happen on the engine goroutine too: GridRev bumps are
-	// posted there and the render reads Screen after bumping.)
+	// Layout is the tabs and split panes.
+	Layout *Layout
 
 	client *hc.Client
-	att    *attachState
+	// atts are the live attaches by terminal address.
+	atts map[string]*attachState
+	// sizes remembers each pane's box in cols and rows.
+	sizes map[string][2]int
 
 	mu       sync.Mutex
 	demo     bool
@@ -68,15 +65,11 @@ type Store struct {
 	pollMu  sync.Mutex
 	polling string
 	cancel  chan struct{}
-
-	// The grid's box, in cols and rows, kept across selections.
-	gridCols, gridRows int
-	gridTouched        bool
 }
 
 // NewStore builds the signals under cx.
 func NewStore(cx *core.Scope) *Store {
-	return &Store{
+	store := &Store{
 		cx:        cx,
 		Conn:      core.NewSignal(cx, ConnOff),
 		Machines:  core.NewSignalFunc(cx, []Machine{}, sliceEqual[Machine]),
@@ -84,9 +77,12 @@ func NewStore(cx *core.Scope) *Store {
 		Selected:  core.NewSignal(cx, ""),
 		Blocks:    core.NewSignalFunc(cx, []Block{}, sliceEqual[Block]),
 		Age:       core.NewSignal(cx, 0),
-		Grid:      core.NewSignal(cx, false),
 		GridRev:   core.NewSignal(cx, 0),
+		atts:      map[string]*attachState{},
+		sizes:     map[string][2]int{},
 	}
+	store.Layout = NewLayout(cx)
+	return store
 }
 
 // sliceEqual compares slices of app records cheaply enough for a signal's
@@ -118,10 +114,14 @@ func (s *Store) showDemo() {
 	s.demo = true
 	s.mu.Unlock()
 	s.Conn.Set(ConnDemo)
-	s.Grid.Set(false)
 	s.Machines.Set(demoMachines)
 	s.Terminals.Set(demoTerminals)
-	s.startPolling("t1")
+	s.Layout.OpenAddress("t1")
+	// The demo opens the agent's transcript, not the grid.
+	if _, p := s.Layout.FocusedPane(); p != nil {
+		p.Chat = true
+	}
+	s.syncPanes()
 }
 
 // Connect dials herdr-core: the socket when there is one, else
@@ -182,21 +182,9 @@ func (s *Store) Connect() {
 					s.Conn.Set(ConnReady)
 					s.mu.Lock()
 					cc := s.client
-					touched := s.gridTouched
 					s.mu.Unlock()
 					if cc != nil {
 						s.refreshLists(cc)
-					}
-					// A real core opens in the terminal: the grid is
-					// what a terminal app is for. Toggling to the
-					// transcript is the user's choice, remembered.
-					if !touched {
-						s.Grid.Set(true)
-						if addr := s.Selected.Get(); addr != "" {
-							s.stopAttach()
-							s.cancelPolling()
-							s.startAttach(addr)
-						}
 					}
 				case hc.StateFailed:
 					s.Conn.Set(ConnFailed)
@@ -246,22 +234,135 @@ func (s *Store) onEvent(params json.RawMessage) {
 	}
 }
 
-// Select opens an agent: its transcript loads and the poller follows it.
+// Select opens an agent in the focused pane of the active tab.
 // Called from UI handlers, on the engine goroutine.
 func (s *Store) Select(address string) {
-	s.selectNow(address)
+	s.Layout.OpenAddress(address)
+	s.syncPanes()
 }
 
-func (s *Store) selectNow(address string) {
-	s.Selected.Set(address)
-	s.Blocks.Set(nil)
-	s.stopAttach()
-	s.cancelPolling()
-	if s.Grid.Get() {
-		s.startAttach(address)
+// FocusPane gives a pane the focus and re-syncs attaches and the chat
+// poller. Engine goroutine.
+func (s *Store) FocusPane(paneID string) {
+	s.Layout.FocusPane(paneID)
+	s.syncPanes()
+}
+
+// OpenPaneAddress shows address in a specific pane.
+func (s *Store) OpenPaneAddress(paneID, address string) {
+	t := s.Layout.ActiveTab()
+	if t == nil {
 		return
 	}
-	s.startPolling(address)
+	if _, p := FindPane(t, paneID); p == nil {
+		return
+	}
+	if t.Zoom != "" && t.Zoom != paneID {
+		t.Zoom = ""
+	}
+	// If another pane in this tab already shows the address, swap it out
+	// so one terminal is never attached twice in a tab.
+	if other := PaneByAddress(t, address); other != nil && other.ID != paneID {
+		other.Address = ""
+	}
+	_, p := FindPane(t, paneID)
+	p.Address = address
+	p.Chat = false
+	t.Focus = paneID
+	s.Layout.Version.Update(func(n int) int { return n + 1 })
+	s.syncPanes()
+}
+
+// SplitFocused splits the focused pane; vertical stacks (split down). The
+// new pane takes the next free terminal, or is left empty.
+func (s *Store) SplitFocused(vertical bool) {
+	t := s.Layout.ActiveTab()
+	if t == nil {
+		return
+	}
+	p := s.Layout.Split("", vertical, s.freeAddress(t))
+	_ = p
+	s.syncPanes()
+}
+
+// SplitPane splits a specific pane.
+func (s *Store) SplitPane(paneID string, vertical bool) {
+	t := s.Layout.ActiveTab()
+	if t == nil {
+		return
+	}
+	s.Layout.Split(paneID, vertical, s.freeAddress(t))
+	s.syncPanes()
+}
+
+// freeAddress picks the first terminal not yet shown in the tab.
+func (s *Store) freeAddress(t *Tab) string {
+	used := map[string]bool{}
+	for _, p := range AllPanes(t) {
+		if p.Address != "" {
+			used[p.Address] = true
+		}
+	}
+	for _, term := range s.Terminals.Get() {
+		if !used[term.Address] {
+			return term.Address
+		}
+	}
+	return ""
+}
+
+// ClosePane closes a pane, folds its split and re-syncs.
+func (s *Store) ClosePane(paneID string) {
+	s.Layout.ClosePane(paneID)
+	s.syncPanes()
+}
+
+// CloseTab closes tab i, then re-syncs.
+func (s *Store) CloseTab(i int) {
+	s.Layout.CloseTab(i)
+	s.syncPanes()
+}
+
+// NewTab opens a new tab showing the first free terminal.
+func (s *Store) NewTab() {
+	t := s.Layout.NewTab()
+	if t == nil {
+		return
+	}
+	if p := AllPanes(t); len(p) > 0 {
+		if addr := s.freeAddress(t); addr != "" {
+			p[0].Address = addr
+		}
+	}
+	s.syncPanes()
+}
+
+// SetActiveTab switches tabs and re-syncs.
+func (s *Store) SetActiveTab(i int) {
+	s.Layout.SetActive(i)
+	s.syncPanes()
+}
+
+// ToggleZoom toggles zoom on the focused (or given) pane.
+func (s *Store) ToggleZoom(paneID string) {
+	s.Layout.ToggleZoom(paneID)
+	s.syncPanes()
+}
+
+// TogglePaneChat flips a pane between terminal grid and transcript.
+func (s *Store) TogglePaneChat(paneID string) {
+	s.Layout.ToggleChat(paneID)
+	s.syncPanes()
+}
+
+// SetRatio resizes a split.
+func (s *Store) SetRatio(nodeID string, ratio float32) {
+	s.Layout.SetRatio(nodeID, ratio)
+}
+
+// RenameTab names a tab.
+func (s *Store) RenameTab(i int, title string) {
+	s.Layout.RenameTab(i, title)
 }
 
 // startPolling reads the open agent's screen: at once, then 0.2 s while
@@ -365,6 +466,17 @@ func (s *Store) refreshOne(t Terminal) {
 		}
 	}
 	s.Terminals.Set(list)
+}
+
+// Refresh asks the core for fresh lists.
+func (s *Store) Refresh() {
+	s.mu.Lock()
+	c := s.client
+	s.mu.Unlock()
+	if c != nil {
+		c.Call("terminal.list", map[string]any{"all": true})
+		c.Call("machine.list", map[string]any{})
+	}
 }
 
 // Send sends the composer's text to the open agent. A leading / that the

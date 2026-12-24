@@ -52,15 +52,19 @@ func TestSelectAndSend(t *testing.T) {
 	t.Setenv("HERDR_LAN", "off")
 	app := nsgotest.Start(t, Root)
 	// On a phone the sidebar starts folded; open it, then pick t2, the
-	// codex agent in the demo.
+	// codex agent in the demo. It opens in the terminal grid.
 	app.Press("role:button Machines and agents")
 	app.Press("id:agent-t2")
 	app.Settle()
 	if name := app.Find("id:open-name").Text; !strings.Contains(name, "codex") {
 		t.Fatalf("header reads %q, want codex", name)
 	}
-	// The composer sends to the open agent; the demo echoes the line into
-	// the transcript.
+	if !app.Exists("id:grid") {
+		t.Fatal("the terminal grid did not open")
+	}
+	// The pane's chat button swaps the grid for the transcript; the
+	// composer sends to the open agent and the demo echoes the line.
+	app.Press("id:pane-chat")
 	app.Type("id:composer", "hello there")
 	app.Press("id:send")
 	if !app.Exists("text:hello there") {
