@@ -155,7 +155,11 @@ type Screen struct {
 	tabStops   []bool
 	lastRune   rune // for REP
 
-	Title   string
+	Title string
+	// Cwd is the working directory the program reported with OSC 7.
+	Cwd string
+	// Resume is the program's OSC 7577 resume command/marker, when it set one.
+	Resume  string
 	replies []byte
 }
 
@@ -656,7 +660,8 @@ func (p *Parser) esc(b byte) {
 }
 
 func (p *Parser) oscDispatch() {
-	osc := string(p.osc)
+	// The terminator was collected with the payload (BEL or ESC \).
+	osc := strings.TrimRight(string(p.osc), "\x07\x1b\\")
 	cmd, rest, has := strings.Cut(osc, ";")
 	if !has {
 		return
@@ -666,9 +671,65 @@ func (p *Parser) oscDispatch() {
 		p.S.Title = sanitizeTitle(rest)
 	case "1":
 		// icon name: nothing
+	case "7":
+		// OSC 7: the current working directory as a file:// URL.
+		if cwd := fileURLPath(rest); cwd != "" {
+			p.S.Cwd = cwd
+		}
+	case "7577":
+		// OSC 7577: how to resume the program running here.
+		if r := strings.TrimSpace(sanitizeTitle(rest)); r != "" {
+			p.S.Resume = r
+		}
 	case "52":
 		// clipboard: not wired
 	}
+}
+
+// fileURLPath turns an OSC 7 file://host/path value into the path,
+// percent-decoded.
+func fileURLPath(v string) string {
+	v = strings.TrimSpace(v)
+	const scheme = "file://"
+	if !strings.HasPrefix(v, scheme) {
+		return ""
+	}
+	rest := v[len(scheme):]
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		rest = rest[i:]
+	} else {
+		return ""
+	}
+	var b strings.Builder
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == '%' && i+2 < len(rest) {
+			hi, ok1 := hexVal(rest[i+1])
+			lo, ok2 := hexVal(rest[i+2])
+			if ok1 && ok2 {
+				b.WriteByte(hi<<4 | lo)
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(rest[i])
+	}
+	p := b.String()
+	if p == "/" {
+		return "/"
+	}
+	return strings.TrimRight(p, "/")
+}
+
+func hexVal(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
 }
 
 func sanitizeTitle(s string) string {

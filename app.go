@@ -16,6 +16,35 @@ import (
 	"github.com/nsgo-dev/nsgo/ui"
 )
 
+// clampLook keeps a Look multiplier in range; zero or out-of-range values
+// fall back to 1 (100%).
+func clampLook(v, lo, hi float32) float32 {
+	if v <= 0 {
+		return 1
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// adjustLook nudges a Look multiplier by delta, staying in [0.8, 2.0] on
+// tenths.
+func adjustLook(sig *core.Signal[float32], delta float32) {
+	v := clampLook(sig.Get(), 0.8, 2.0) + delta
+	if v < 0.8 {
+		v = 0.8
+	}
+	if v > 2.0 {
+		v = 2.0
+	}
+	v = float32(int(v*10+0.5)) / 10
+	sig.Set(v)
+}
+
 // Root is the app's first screen.
 func Root(cx *core.Scope) core.Node {
 	// One app per process in production; tests start several in a row, so
@@ -24,14 +53,34 @@ func Root(cx *core.Scope) core.Node {
 	splitStates = map[string]*splitState{}
 	paneWidths = map[string]*core.Signal[float32]{}
 	registerFonts(cx)
+	saved := loadSettings()
+	keyOverrides = loadKeyOverrides()
 	store := herd.NewStore(cx)
+	store.SavedTabs, store.SavedActive = loadTabs()
 	store.Connect()
 	go startRemote()
 	draft := core.NewSignal(cx, "")
-	theme := core.NewSignal(cx, "Auto")
+	themeName := saved.Theme
+	if themeName == "" {
+		themeName = "Auto"
+	}
+	theme := core.NewSignal(cx, themeName)
 	settingsOpen := core.NewSignal(cx, false)
 	paletteOpen := core.NewSignal(cx, false)
-	fontScale := core.NewSignal(cx, float32(1))
+	fontScale := core.NewSignal(cx, clampLook(saved.Scale, 0.8, 1.4))
+	lineMul := core.NewSignal(cx, clampLook(saved.LineHeight, 0.8, 2.0))
+	cellMul := core.NewSignal(cx, clampLook(saved.CellWidth, 0.8, 2.0))
+	lookLineH, lookCellW = lineMul, cellMul
+	peekTerminal = store.PeekOpen
+	cx.OnNotificationPress(func(id string) {
+		if rest, ok := strings.CutPrefix(id, "herdrgo:"); ok {
+			if i := strings.LastIndexByte(rest, ':'); i > 0 {
+				rest = rest[:i]
+			}
+			store.Select(rest)
+		}
+	})
+	persistWorkspace(cx, store, theme, fontScale, lineMul, cellMul)
 	renameOpen := core.NewSignal(cx, false)
 	renameDraft := core.NewSignal(cx, "")
 	renameCtl = &renameState{open: renameOpen, draft: renameDraft}
@@ -70,7 +119,7 @@ func Root(cx *core.Scope) core.Node {
 	return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
 		shell,
 		peekOverlay(cx, store, theme, fontScale),
-		settingsSheet(cx, theme, settingsOpen, fontScale),
+		settingsSheet(cx, theme, settingsOpen, fontScale, lineMul, cellMul),
 		renameSheet(cx, store, renameOpen, renameDraft),
 		machineSheet(cx, store, addMachineOpen, machineTarget, machineName),
 		palette(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, fontScale, addMachineOpen),
@@ -216,14 +265,12 @@ func openName(store *herd.Store) string {
 // Control is the terminal's own modifier, as gorex does it.
 func bindShortcuts(cx *core.Scope, store *herd.Store, theme *core.Signal[string], paletteOpen, settingsOpen, sidebarOpen *core.Signal[bool], draft *core.Signal[string], scale *core.Signal[float32]) {
 	table := shortcutTable(store, theme, paletteOpen, settingsOpen, sidebarOpen, scale)
-	for key, fn := range table {
+	for action, fn := range table {
 		fn := fn
-		cx.OnKey(key, fn)
+		if key := boundKey(action); key != "" {
+			cx.OnKey(key, fn)
+		}
 	}
-	// gorex's ⌘P as well as ⇧⌘P; Control+Tab cycles tabs everywhere.
-	cx.OnKey("mod+p", func() { paletteOpen.Set(true) })
-	cx.OnKey("ctrl+tab", func() { cycleTab(store, 1) })
-	cx.OnKey("ctrl+shift+tab", func() { cycleTab(store, -1) })
 }
 
 // cycleTab switches to the next/previous tab, wrapping.
@@ -258,53 +305,53 @@ func shortcutTable(store *herd.Store, theme *core.Signal[string], paletteOpen, s
 		return ""
 	}
 	return map[string]func(){
-		shortcutKey("palette"): func() { paletteOpen.Set(true) },
-		shortcutKey("newtab"):  store.NewTab,
-		shortcutKey("closetab"): func() {
+		"palette": func() { paletteOpen.Set(true) },
+		"newtab":  store.NewTab,
+		"closetab": func() {
 			store.CloseTab(store.Layout.Active)
 		},
-		shortcutKey("closePane"): func() { store.ClosePane(focusID()) },
-		shortcutKey("splitRight"): func() {
+		"closePane": func() { store.ClosePane(focusID()) },
+		"splitRight": func() {
 			store.SplitFocused(false)
 		},
-		shortcutKey("splitDown"): func() { store.SplitFocused(true) },
-		shortcutKey("zoom"):      func() { store.ToggleZoom(focusID()) },
-		shortcutKey("chat"):      func() { store.TogglePaneChat(focusID()) },
-		shortcutKey("newAgent"):  func() { store.NewAgent("shell", "") },
-		shortcutKey("refresh"):   func() { store.Refresh() },
-		shortcutKey("sidebar"):   func() { sidebarOpen.Set(!sidebarOpen.Get()) },
-		shortcutKey("settings"):  func() { settingsOpen.Set(true) },
-		shortcutKey("renameTab"): func() {
+		"splitDown": func() { store.SplitFocused(true) },
+		"zoom":      func() { store.ToggleZoom(focusID()) },
+		"chat":      func() { store.TogglePaneChat(focusID()) },
+		"newAgent":  func() { store.NewAgent("shell", "") },
+		"refresh":   func() { store.Refresh() },
+		"sidebar":   func() { sidebarOpen.Set(!sidebarOpen.Get()) },
+		"settings":  func() { settingsOpen.Set(true) },
+		"renameTab": func() {
 			if tab := store.Layout.ActiveTab(); tab != nil {
 				openRenameTab(store, tab)
 			}
 		},
-		shortcutKey("clear"): func() {
+		"clear": func() {
 			if tab := store.Layout.ActiveTab(); tab != nil {
 				if _, p := herd.FindPane(tab, tab.Focus); p != nil && p.Address != "" && !p.Chat {
 					store.GridInput(p.Address, "l", termModsCtrl)
 				}
 			}
 		},
-		shortcutKey("zoomIn"):     func() { adjustScale(scale, 0.1) },
-		shortcutKey("zoomOut"):    func() { adjustScale(scale, -0.1) },
-		shortcutKey("zoomReset"):  func() { scale.Set(1) },
-		shortcutKey("focusLeft"):  func() { store.FocusDirection("left") },
-		shortcutKey("focusRight"): func() { store.FocusDirection("right") },
-		shortcutKey("focusUp"):    func() { store.FocusDirection("up") },
-		shortcutKey("focusDown"):  func() { store.FocusDirection("down") },
-		"mod+=":                   func() { adjustScale(scale, 0.1) },
-		"mod+-":                   func() { adjustScale(scale, -0.1) },
-		"mod+0":                   func() { scale.Set(1) },
-		"mod+1":                   func() { store.SetActiveTab(0) },
-		"mod+2":                   func() { store.SetActiveTab(1) },
-		"mod+3":                   func() { store.SetActiveTab(2) },
-		"mod+4":                   func() { store.SetActiveTab(3) },
-		"mod+5":                   func() { store.SetActiveTab(4) },
-		"mod+6":                   func() { store.SetActiveTab(5) },
-		"mod+7":                   func() { store.SetActiveTab(6) },
-		"mod+8":                   func() { store.SetActiveTab(7) },
-		"mod+9":                   func() { store.SetActiveTab(8) },
+		"zoomIn":     func() { adjustScale(scale, 0.1) },
+		"zoomOut":    func() { adjustScale(scale, -0.1) },
+		"zoomReset":  func() { scale.Set(1) },
+		"focusLeft":  func() { store.FocusDirection("left") },
+		"focusRight": func() { store.FocusDirection("right") },
+		"focusUp":    func() { store.FocusDirection("up") },
+		"focusDown":  func() { store.FocusDirection("down") },
+		"paletteAlt": func() { paletteOpen.Set(true) },
+		"nextTab":    func() { cycleTab(store, 1) },
+		"prevTab":    func() { cycleTab(store, -1) },
+		"tab1":       func() { store.SetActiveTab(0) },
+		"tab2":       func() { store.SetActiveTab(1) },
+		"tab3":       func() { store.SetActiveTab(2) },
+		"tab4":       func() { store.SetActiveTab(3) },
+		"tab5":       func() { store.SetActiveTab(4) },
+		"tab6":       func() { store.SetActiveTab(5) },
+		"tab7":       func() { store.SetActiveTab(6) },
+		"tab8":       func() { store.SetActiveTab(7) },
+		"tab9":       func() { store.SetActiveTab(8) },
 	}
 }
 
@@ -757,7 +804,7 @@ func renameSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], dra
 }
 
 // settingsSheet picks the terminal's colours and text size.
-func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal[bool], scale *core.Signal[float32]) core.Node {
+func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal[bool], scale, lineMul, cellMul *core.Signal[float32]) core.Node {
 	opts := make([]ui.Option[string], 0, len(uiThemeNames()))
 	for _, name := range uiThemeNames() {
 		opts = append(opts, ui.Option[string]{Value: name, Label: name})
@@ -793,8 +840,24 @@ func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal
 				ui.Button{Text: "+", Label: "Larger text", Variant: ui.ButtonSecondary, OnPress: func() { adjustScale(scale, 0.1) }, TestID: "scale-up"},
 				ui.Button{Text: "Reset", Variant: ui.ButtonGhost, OnPress: func() { scale.Set(1) }, TestID: "scale-reset"},
 			}),
+			core.Text{Content: "Terminal line height", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+			lookRow(cx, lineMul, "line", "Line height", func() { adjustLook(lineMul, -0.1) }, func() { adjustLook(lineMul, 0.1) }),
+			core.Text{Content: "Terminal cell width", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+			lookRow(cx, cellMul, "cell", "Cell width", func() { adjustLook(cellMul, -0.1) }, func() { adjustLook(cellMul, 0.1) }),
 		},
 	}
+}
+
+// lookRow is a Look multiplier's −/value/+ row.
+func lookRow(cx *core.Scope, sig *core.Signal[float32], id, label string, down, up func()) core.Node {
+	c := ui.ColorsOf(cx)
+	return hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+		ui.Button{Text: "−", Label: "Smaller " + strings.ToLower(label), Variant: ui.ButtonSecondary, OnPress: down, TestID: id + "-down"},
+		core.Text{ContentFunc: func() string { return fmt.Sprintf("%d%%", int(sig.Get()*100+0.5)) },
+			Style: core.Style{FontSize: 13, Color: c.Text(), MinWidth: core.Pt(48)}, TestID: id + "-value"},
+		ui.Button{Text: "+", Label: "Larger " + strings.ToLower(label), Variant: ui.ButtonSecondary, OnPress: up, TestID: id + "-up"},
+		ui.Button{Text: "Reset", Variant: ui.ButtonGhost, OnPress: func() { sig.Set(1) }, TestID: id + "-reset"},
+	})
 }
 
 // watchRoot is the round-screen version: one agent at a time, its

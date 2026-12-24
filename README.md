@@ -48,6 +48,18 @@ machines, agents and conversations — to the phone in your pocket.
 - **Conversation** — or the same screen as a transcript: your `❯` lines,
   its prose, fenced code as cards, `⏺` tool calls, `⎿` output. One
   composer with `/` commands. The header toggles between the two.
+- **Terminal details** — addresses in the text (`t7`, `vps/t7`) are
+  clickable and peek that terminal; `Cmd+A` / `Ctrl+Shift+A` selects the
+  screen and scrollback; OSC 7 (working directory) and OSC 7577 (program
+  resume) are parsed and kept; text size, line height and cell width are
+  adjustable in Settings (Look); notifications fire when an agent you are
+  not looking at becomes blocked or done.
+- **Personal setup** — `keys.json` in the config directory overrides any
+  shortcut by action name; `settings.json` (theme and Look values) and
+  `layout.json` (tabs, panes, split ratios, chat panes) are saved and
+  restored on the next launch; built-in layout presets (Single pane, Two
+  columns, 2×2 grid) rearrange the tab from the palette. `HERDR_PERSIST=off`
+  turns the files off.
 - **Remote access** — the desktop dials **out** to an
   [`alma-relay`](https://github.com/yetone/alma-relay) Cloudflare Worker
   (wire-compatible with nanoherdr's, `herdr.leeapp.dev` by default), so a
@@ -91,6 +103,7 @@ nsgo test                      # the UI, headless (HERDR_DEMO=1 stands in)
 | `internal/herd/` | the app's state as signals; the layout (tabs + splits); the transcript parser; the live attaches; the demo herd |
 | `internal/term/` | the terminal emulator: the VT parser, the cell grid, semantic colours, key encoding |
 | `theme.go`, `fonts.go`, `programs.go` | terminal palettes, the embedded font, program names and glyphs |
+| `keys.go`, `persist.go` | keys.json overrides; settings and layout persistence |
 | `internal/relay/` | the relay agent (outbound WSS, `wopen`↔core bridge, credit), the LAN bridge, pairing |
 
 ## Phone pairing

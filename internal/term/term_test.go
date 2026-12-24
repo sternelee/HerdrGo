@@ -250,3 +250,20 @@ func TestOriginModeClamps(t *testing.T) {
 		t.Fatalf("cursor escaped the region to row %d", s.CursorY)
 	}
 }
+
+func TestOSC7And7577(t *testing.T) {
+	s := NewScreen(20, 2)
+	p := NewParser(s)
+	p.Feed([]byte("\x1b]7;file://myhost/Users/me/my%20dir\x07"))
+	if s.Cwd != "/Users/me/my dir" {
+		t.Fatalf("cwd %q", s.Cwd)
+	}
+	p.Feed([]byte("\x1b]7;file:///\x1b\\"))
+	if s.Cwd != "/" {
+		t.Fatalf("root cwd %q", s.Cwd)
+	}
+	p.Feed([]byte("\x1b]7577;pi --resume abc123\x07"))
+	if s.Resume != "pi --resume abc123" {
+		t.Fatalf("resume %q", s.Resume)
+	}
+}

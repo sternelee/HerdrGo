@@ -565,6 +565,91 @@ func absF(f float32) float32 {
 	return f
 }
 
+// Restore replaces the workspace with saved tabs (see persist.go).
+func (l *Layout) Restore(tabs []*Tab, active int) {
+	if len(tabs) == 0 {
+		return
+	}
+	l.Tabs = tabs
+	if active >= 0 && active < len(tabs) {
+		l.Active = active
+	} else {
+		l.Active = 0
+	}
+	// Saved trees bring their own node IDs; new ones start well clear.
+	l.nextID = 6000
+	l.bump()
+}
+
+// ApplyPreset rebuilds the active tab's tree with a built-in layout
+// (herdr-app's Herdr / Terminals layouts): "single", "columns" or "grid",
+// filling it with the given addresses in order.
+func (l *Layout) ApplyPreset(preset string, addresses []string) {
+	t := l.ActiveTab()
+	if t == nil {
+		t = l.newTab()
+		l.Active = len(l.Tabs) - 1
+	}
+	// Drop duplicate addresses, keeping order.
+	var addrs []string
+	seen := map[string]bool{}
+	for _, a := range addresses {
+		if a == "" || seen[a] {
+			continue
+		}
+		seen[a] = true
+		addrs = append(addrs, a)
+	}
+	if len(addrs) == 0 {
+		addrs = []string{""}
+	}
+	leaf := func(addr string) *Node {
+		return &Node{ID: l.id("n"), Pane: &Pane{ID: l.id("p"), Address: addr}}
+	}
+	var root *Node
+	switch preset {
+	case "columns":
+		if len(addrs) >= 2 {
+			root = &Node{ID: l.id("n"), Vertical: false, Ratio: 0.5, A: leaf(addrs[0]), B: leaf(addrs[1])}
+		} else {
+			root = leaf(addrs[0])
+		}
+	case "grid":
+		top := leaf(addrs[0])
+		if len(addrs) >= 2 {
+			top = &Node{ID: l.id("n"), Vertical: false, Ratio: 0.5, A: leaf(addrs[0]), B: leaf(addrs[1])}
+		}
+		if len(addrs) >= 3 {
+			bottom := leaf(addrs[2])
+			if len(addrs) >= 4 {
+				bottom = &Node{ID: l.id("n"), Vertical: false, Ratio: 0.5, A: leaf(addrs[2]), B: leaf(addrs[3])}
+			}
+			root = &Node{ID: l.id("n"), Vertical: true, Ratio: 0.5, A: top, B: bottom}
+		} else {
+			root = top
+		}
+	default: // "single"
+		root = leaf(addrs[0])
+	}
+	t.Root = root
+	t.Zoom = ""
+	t.Focus = firstPaneID(root)
+	l.bump()
+}
+
+func firstPaneID(n *Node) string {
+	if n == nil {
+		return ""
+	}
+	if n.Pane != nil {
+		return n.Pane.ID
+	}
+	if id := firstPaneID(n.A); id != "" {
+		return id
+	}
+	return firstPaneID(n.B)
+}
+
 // PruneAddress drops panes whose terminal is gone (not in known).
 func (l *Layout) PruneAddress(known map[string]bool) {
 	changed := false

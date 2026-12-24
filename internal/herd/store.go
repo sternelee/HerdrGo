@@ -78,6 +78,15 @@ type Store struct {
 	pendingOpen   bool
 	pendingExpiry int
 
+	// prevWords remembers each agent's status word, for the notifications
+	// on a change to blocked or done.
+	prevWords map[string]string
+
+	// SavedTabs is a restored workspace waiting for the first terminal
+	// list (see persist.go).
+	SavedTabs   []*Tab
+	SavedActive int
+
 	pollMu  sync.Mutex
 	polling string
 	cancel  chan struct{}
@@ -396,6 +405,29 @@ func (s *Store) NewTab() {
 	}
 	s.syncPanes()
 	s.spawnShell(panes[0].ID)
+}
+
+// ApplyLayoutPreset rebuilds the active tab with a built-in layout
+// ("single", "columns" or "grid"), filling it with the focused terminal
+// first, then the other live ones.
+func (s *Store) ApplyLayoutPreset(preset string) {
+	focus := ""
+	if tab := s.Layout.ActiveTab(); tab != nil {
+		if _, p := FindPane(tab, tab.Focus); p != nil {
+			focus = p.Address
+		}
+	}
+	var addrs []string
+	if focus != "" {
+		addrs = append(addrs, focus)
+	}
+	for _, t := range s.Terminals.Get() {
+		if t.Address != focus {
+			addrs = append(addrs, t.Address)
+		}
+	}
+	s.Layout.ApplyPreset(preset, addrs)
+	s.syncPanes()
 }
 
 // SetActiveTab switches tabs and re-syncs.
@@ -794,8 +826,13 @@ func (s *Store) armPendingExpiry() {
 func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 	prev := s.Terminals.Get()
 	prevSet := map[string]bool{}
+	prevWords := map[string]string{}
 	for _, t := range prev {
 		prevSet[t.Address] = true
+		prevWords[t.Address] = t.Word()
+	}
+	if s.prevWords == nil {
+		s.prevWords = map[string]string{}
 	}
 	s.Terminals.Set(terms)
 	if len(machines) > 0 {
@@ -808,6 +845,13 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 		if s.listsLoaded && !prevSet[t.Address] {
 			fresh = append(fresh, t.Address)
 		}
+	}
+	// First list after a restart: bring the saved workspace back.
+	if !s.listsLoaded && len(s.SavedTabs) > 0 {
+		tabs := s.SavedTabs
+		s.Layout.Restore(tabs, s.SavedActive)
+		s.SavedTabs = nil
+		s.Layout.PruneAddress(known)
 	}
 	if s.listsLoaded {
 		s.Layout.PruneAddress(known)
@@ -825,7 +869,53 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 		}
 	}
 	s.listsLoaded = true
+	s.notifyTransitions(terms, prevWords)
 	s.syncPanes()
+}
+
+// notifyTransitions posts a system notification when an agent the user
+// is not looking at becomes blocked or done (herdr-app notifies for work
+// that needs you while you look elsewhere).
+func (s *Store) notifyTransitions(terms []Terminal, prevWords map[string]string) {
+	if os.Getenv("HERDR_NOTIFY") == "off" {
+		return
+	}
+	peek := s.Peek.Get()
+	focus := ""
+	if tab := s.Layout.ActiveTab(); tab != nil {
+		if _, p := FindPane(tab, tab.Focus); p != nil {
+			focus = p.Address
+		}
+	}
+	for _, t := range terms {
+		word := t.Word()
+		old := s.prevWords[t.Address]
+		s.prevWords[t.Address] = word
+		if old == "" || old == word || (word != "blocked" && word != "done") {
+			continue
+		}
+		if t.Address == focus || t.Address == peek {
+			continue
+		}
+		title := t.DisplayName()
+		if title == "" {
+			title = t.Address
+		}
+		body := word
+		if t.Status != nil {
+			if t.Status.Msg != "" {
+				body = t.Status.Msg
+			} else if t.Status.Title != "" {
+				body = t.Status.Title
+			}
+		}
+		body += " · " + t.Workspace()
+		_ = s.cx.ShowNotification(core.Notification{
+			ID:    "herdrgo:" + t.Address + ":" + seenKey(t),
+			Title: title,
+			Body:  body,
+		}, nil)
+	}
 }
 
 // Stop ends an agent and removes its pane once it is gone (herdr-app's

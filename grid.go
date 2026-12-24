@@ -43,12 +43,29 @@ type TerminalGrid struct {
 	Scale func() float32
 }
 
-// gridMetrics returns the cell box and font sizes for a scale.
+// Look settings: the line height and cell width multipliers (1 = 100%),
+// kept in package globals the grid reads; nil outside the app.
+var lookLineH, lookCellW *core.Signal[float32]
+
+func lookMul(sig *core.Signal[float32]) float32 {
+	if sig == nil {
+		return 1
+	}
+	if v := sig.Get(); v >= 0.8 && v <= 2.0 {
+		return v
+	}
+	return 1
+}
+
+// gridMetrics returns the cell box and font sizes for a scale, applying
+// the Look line-height and cell-width multipliers.
 func gridMetrics(scale float32) (cellWv, cellHv, fontSize, lineHeight float32) {
 	if scale <= 0 {
 		scale = 1
 	}
-	return 7.8 * scale, 17.0 * scale, 12 * scale, 17 * scale
+	lineMul := lookMul(lookLineH)
+	cellMul := lookMul(lookCellW)
+	return 7.8 * scale * cellMul, 17.0 * scale * lineMul, 12 * scale, 17 * scale * lineMul
 }
 
 // gridState is one pane's persistent state.
@@ -285,9 +302,13 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 									s0, s1 = orderCells(s0, s1)
 								}
 								sc := scaleNow()
+								// Tracked reads: repaint when Look changes.
+								_ = lookMul(lookLineH)
+								_ = lookMul(lookCellW)
 								cw, ch, fs, lh := gridMetrics(sc)
 								_ = cw
 								_ = ch
+								links := addressResolver(store, address)
 								rows := make([]core.Node, 0, screen.Rows+64)
 								hist := scrollbackTail(screen)
 								total := len(hist) + screen.Rows
@@ -319,7 +340,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 									if idx >= len(hist) {
 										visY = idx - len(hist)
 									}
-									rows = append(rows, rowNode(line, screen, visY, font, fs, lh, &th, sel))
+									rows = append(rows, rowNode(line, screen, visY, font, fs, lh, &th, sel, links))
 								}
 								return core.View{
 									Style: core.Style{Gap: 0, Background: core.RGB(th.Bg)},
@@ -482,9 +503,9 @@ func selectionText(screen *term.Screen, s, e cellPos) string {
 
 // rowNode draws one row of cells as a single monospace Text with spans.
 // y is the row in the visible grid, or -1 for a scrollback line.
-func rowNode(row []term.Cell, screen *term.Screen, y int, font string, fontSize, lineHeight float32, th *TermTheme, sel *[2]int) core.Node {
+func rowNode(row []term.Cell, screen *term.Screen, y int, font string, fontSize, lineHeight float32, th *TermTheme, sel *[2]int, links map[string]string) core.Node {
 	return core.Text{
-		Spans:         rowSpans(row, screen, y, th, sel),
+		Spans:         linkAddresses(rowSpans(row, screen, y, th, sel), links),
 		NoFontScaling: true,
 		Style: core.Style{
 			FontFamily: font, FontSize: core.Points(fontSize),
@@ -579,6 +600,128 @@ func rowSpans(row []term.Cell, screen *term.Screen, y int, th *TermTheme, sel *[
 	}
 	return spans
 }
+
+// addressResolver maps the tokens a row may print to the live terminal
+// they name: bare addresses (t7) resolve on the terminal's own machine,
+// "vps/t7" names one on another (herdr-app's clickable addresses).
+func addressResolver(store *herd.Store, current string) map[string]string {
+	terms := store.Terminals.Get()
+	curMachine := ""
+	for _, t := range terms {
+		if t.Address == current {
+			if t.Machine != "" {
+				curMachine = t.Machine
+			} else if i := strings.IndexByte(current, '/'); i > 0 {
+				curMachine = current[:i]
+			}
+			break
+		}
+	}
+	if len(terms) < 2 {
+		return nil
+	}
+	out := map[string]string{}
+	for _, t := range terms {
+		full := t.Address
+		if t.Machine != "" && !strings.Contains(full, "/") {
+			full = t.Machine + "/" + full
+		}
+		if full != "" {
+			out[full] = t.Address
+		}
+		// Short form names a terminal on the same machine.
+		if t.Machine == curMachine && t.Address != full {
+			out[t.Address] = t.Address
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// addressTokenRune reports whether c can be part of an address token.
+func addressTokenRune(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		c == '/' || c == '_' || c == '-' || c == '.'
+}
+
+// linkAddresses splits spans at terminal addresses and makes those tokens
+// press to peek the terminal they name.
+func linkAddresses(spans []core.Span, links map[string]string) []core.Span {
+	if len(links) == 0 {
+		return spans
+	}
+	var out []core.Span
+	for _, sp := range spans {
+		text := sp.Content
+		if text == "" || sp.OnPress != nil {
+			out = append(out, sp)
+			continue
+		}
+		// Find address tokens in the plain text.
+		i := 0
+		last := 0
+		emit := func(piece string, target string) {
+			piece = strings.TrimRight(piece, ".,:;)")
+			if piece == "" {
+				return
+			}
+			n := sp
+			n.Content = piece
+			if target != "" {
+				target := target
+				n.OnPress = func(core.PressEvent) { peekTerminal(target) }
+			}
+			out = append(out, n)
+		}
+		for i < len(text) {
+			if !addressTokenRune(text[i]) {
+				i++
+				continue
+			}
+			j := i
+			for j < len(text) && addressTokenRune(text[j]) {
+				j++
+			}
+			token := text[i:j]
+			trimmed := strings.TrimRight(token, ".,:;)")
+			if target, ok := links[trimmed]; ok {
+				if i > last {
+					emit(text[last:i], "")
+				}
+				n := sp
+				n.Content = trimmed
+				n.Content = trimmed
+				t := target
+				n.OnPress = func(core.PressEvent) { peekTerminal(t) }
+				n.Style = sp.Style
+				out = append(out, n)
+				// Trailing punctuation back as plain text.
+				if rest := token[len(trimmed):]; rest != "" {
+					tail := sp
+					tail.Content = rest
+					tail.OnPress = nil
+					out = append(out, tail)
+				}
+				last = j
+			}
+			i = j
+		}
+		if last == 0 {
+			out = append(out, sp)
+			continue
+		}
+		if last < len(text) {
+			emit(text[last:], "")
+		}
+	}
+	return out
+}
+
+// peekTerminal opens an address in the peek overlay; the app wires the
+// current store in Root.
+var peekTerminal = func(address string) {}
 
 // monoFont is the platform's monospace family: the embedded font when it
 // registered, else the system's.

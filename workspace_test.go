@@ -318,3 +318,56 @@ func TestOrderWorkers(t *testing.T) {
 		}
 	}
 }
+
+// The Look line-height and cell-width steppers change their percentages.
+func TestLookSettings(t *testing.T) {
+	app := startDemo(t)
+	app.Press("id:theme-button")
+	app.Settle()
+	if v := app.Find("id:line-value").Text; v != "100%" {
+		t.Fatalf("line height starts at %q", v)
+	}
+	app.Press("id:line-up")
+	app.Settle()
+	if v := app.Find("id:line-value").Text; v != "110%" {
+		t.Fatalf("line height after + = %q", v)
+	}
+	app.Press("id:cell-down")
+	app.Settle()
+	if v := app.Find("id:cell-value").Text; v != "90%" {
+		t.Fatalf("cell width after - = %q", v)
+	}
+	app.Press("id:line-reset")
+	app.Press("id:cell-reset")
+	app.Settle()
+	if v := app.Find("id:line-value").Text; v != "100%" {
+		t.Fatalf("line height reset = %q", v)
+	}
+}
+
+// A layout preset rebuilds the active tab's splits.
+func TestLayoutPreset(t *testing.T) {
+	app := startDemo(t)
+	app.Press("id:palette-button")
+	app.Settle()
+	app.Type("id:palette", "2x2")
+	app.Settle()
+	// The palette matches "2×2 grid" (Keywords include layout).
+	app.Press("text:Layout: 2×2 grid")
+	app.Settle()
+	for _, addr := range []string{"t1", "t2", "t3", "vps/t7"} {
+		if !app.Exists("id:pane-" + addr) {
+			t.Fatalf("the grid preset is missing pane %s", addr)
+		}
+	}
+	// Single pane then leaves one pane focused.
+	app.Press("id:palette-button")
+	app.Settle()
+	app.Type("id:palette", "single pane")
+	app.Settle()
+	app.Press("text:Layout: Single pane")
+	app.Settle()
+	if app.Exists("id:pane-t2") {
+		t.Fatal("single preset left an extra pane")
+	}
+}

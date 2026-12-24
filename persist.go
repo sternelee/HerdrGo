@@ -1,0 +1,282 @@
+package main
+
+// Settings and workspace persistence, in the app's config directory
+// (herdr-app's settings.json and personal layouts): Look values and the
+// tabs and splits come back after a restart. A demo run or
+// HERDR_PERSIST=off touches nothing, so tests and demos stay clean.
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"time"
+
+	"sternelee/herdr-go/internal/herd"
+
+	"github.com/nsgo-dev/nsgo/core"
+)
+
+// configDir is the app's own config directory: $HERDR_CONFIG_DIR when set,
+// else <config>/herdrgo.
+func configDir() string {
+	if d := os.Getenv("HERDR_CONFIG_DIR"); d != "" {
+		return d
+	}
+	d, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(d, "herdrgo")
+}
+
+// persistOn reports whether this run reads and writes the config files.
+func persistOn() bool {
+	if os.Getenv("HERDR_PERSIST") == "off" {
+		return false
+	}
+	if os.Getenv("HERDR_DEMO") == "1" {
+		return false
+	}
+	return configDir() != ""
+}
+
+// lookSettings are the persisted Look preferences.
+type lookSettings struct {
+	Theme      string  `json:"theme,omitempty"`
+	Scale      float32 `json:"scale,omitempty"`
+	LineHeight float32 `json:"line_height,omitempty"`
+	CellWidth  float32 `json:"cell_width,omitempty"`
+}
+
+func loadSettings() lookSettings {
+	var s lookSettings
+	if !persistOn() {
+		return s
+	}
+	b, err := os.ReadFile(filepath.Join(configDir(), "settings.json"))
+	if err != nil {
+		return s
+	}
+	_ = json.Unmarshal(b, &s)
+	return s
+}
+
+func saveSettings(s lookSettings) {
+	if !persistOn() {
+		return
+	}
+	path := filepath.Join(configDir(), "settings.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	if b, err := json.MarshalIndent(s, "", "  "); err == nil {
+		_ = os.WriteFile(path, b, 0o600)
+	}
+}
+
+// --- layout persistence ---
+
+type layoutFile struct {
+	Active int       `json:"active"`
+	Tabs   []tabFile `json:"tabs"`
+}
+
+type tabFile struct {
+	ID    string    `json:"id"`
+	Title string    `json:"title,omitempty"`
+	Focus string    `json:"focus,omitempty"`
+	Zoom  string    `json:"zoom,omitempty"`
+	Root  *nodeFile `json:"root"`
+}
+
+type nodeFile struct {
+	Pane     *paneFile `json:"pane,omitempty"`
+	Vertical bool      `json:"vertical,omitempty"`
+	Ratio    float32   `json:"ratio,omitempty"`
+	A        *nodeFile `json:"a,omitempty"`
+	B        *nodeFile `json:"b,omitempty"`
+}
+
+type paneFile struct {
+	ID      string `json:"id"`
+	Address string `json:"address,omitempty"`
+	Chat    bool   `json:"chat,omitempty"`
+}
+
+func nodeToFile(n *herd.Node) *nodeFile {
+	if n == nil {
+		return nil
+	}
+	if n.Pane != nil {
+		return &nodeFile{Pane: &paneFile{ID: n.Pane.ID, Address: n.Pane.Address, Chat: n.Pane.Chat}}
+	}
+	return &nodeFile{Vertical: n.Vertical, Ratio: n.Ratio, A: nodeToFile(n.A), B: nodeToFile(n.B)}
+}
+
+func nodeFromFile(n *nodeFile, freshID func() string) *herd.Node {
+	if n == nil {
+		return nil
+	}
+	id := freshID()
+	if n.Pane != nil {
+		p := &herd.Pane{ID: freshID(), Address: n.Pane.Address, Chat: n.Pane.Chat}
+		return &herd.Node{ID: id, Pane: p}
+	}
+	return &herd.Node{ID: id, Vertical: n.Vertical, Ratio: n.Ratio,
+		A: nodeFromFile(n.A, freshID), B: nodeFromFile(n.B, freshID)}
+}
+
+// snapshotLayout turns the layout into its saved form.
+func snapshotLayout(l *herd.Layout) layoutFile {
+	out := layoutFile{Active: l.Active}
+	for _, t := range l.Tabs {
+		tf := tabFile{Title: t.Title, Focus: t.Focus, Zoom: t.Zoom, Root: nodeToFile(t.Root)}
+		// Focus and zoom name panes; find their fresh IDs by walking the
+		// tree in the same order on restore, so store addresses instead.
+		tf.Focus = focusAddress(t)
+		if t.Zoom != "" {
+			if _, p := herd.FindPane(t, t.Zoom); p != nil {
+				tf.Zoom = p.Address
+			}
+		}
+		out.Tabs = append(out.Tabs, tf)
+	}
+	return out
+}
+
+// focusAddress is the focused pane's address ("" for none).
+func focusAddress(t *herd.Tab) string {
+	if _, p := herd.FindPane(t, t.Focus); p != nil {
+		return p.Address
+	}
+	return ""
+}
+
+func saveLayout(l *herd.Layout) {
+	if !persistOn() || l == nil {
+		return
+	}
+	path := filepath.Join(configDir(), "layout.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	if b, err := json.MarshalIndent(snapshotLayout(l), "", "  "); err == nil {
+		_ = os.WriteFile(path, b, 0o600)
+	}
+}
+
+// loadTabs reads the saved workspace into herd tabs (nil when none or
+// broken). Focus and zoom are matched by pane address.
+func loadTabs() ([]*herd.Tab, int) {
+	if !persistOn() {
+		return nil, 0
+	}
+	b, err := os.ReadFile(filepath.Join(configDir(), "layout.json"))
+	if err != nil {
+		return nil, 0
+	}
+	var lf layoutFile
+	if json.Unmarshal(b, &lf) != nil || len(lf.Tabs) == 0 {
+		return nil, 0
+	}
+	// Fresh node IDs keep clear of the layout's own counter.
+	next := 5000
+	freshID := func() string {
+		next++
+		return "n" + itoaSafe(next)
+	}
+	var tabs []*herd.Tab
+	for _, tf := range lf.Tabs {
+		root := nodeFromFile(tf.Root, freshID)
+		if root == nil {
+			continue
+		}
+		t := &herd.Tab{Title: tf.Title, Root: root}
+		// Focus and zoom were saved as addresses.
+		var panes []*herd.Pane
+		var walkPanes func(n *herd.Node)
+		walkPanes = func(n *herd.Node) {
+			if n == nil {
+				return
+			}
+			if n.Pane != nil {
+				panes = append(panes, n.Pane)
+				return
+			}
+			walkPanes(n.A)
+			walkPanes(n.B)
+		}
+		walkPanes(root)
+		for _, p := range panes {
+			if p.Address != "" && p.Address == tf.Focus {
+				t.Focus = p.ID
+			}
+			if p.Address != "" && p.Address == tf.Zoom {
+				t.Zoom = p.ID
+			}
+		}
+		if t.Focus == "" && len(panes) > 0 {
+			t.Focus = panes[0].ID
+		}
+		tabs = append(tabs, t)
+	}
+	if len(tabs) == 0 {
+		return nil, 0
+	}
+	active := lf.Active
+	if active < 0 || active >= len(tabs) {
+		active = 0
+	}
+	return tabs, active
+}
+
+func itoaSafe(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		b[i] = '-'
+	}
+	return string(b[i:])
+}
+
+// persistWorkspace watches the layout and Look settings: the layout saves
+// throttled (600 ms after a change), settings on change.
+func persistWorkspace(cx *core.Scope, store *herd.Store, theme *core.Signal[string], scale, lineH, cellW *core.Signal[float32]) {
+	if !persistOn() {
+		return
+	}
+	var saveTimer *core.Signal[int]
+	saveTimer = core.NewSignal(cx, 0)
+	armed := false
+	core.Watch(cx, func() int { return store.Layout.Version.Get() }, func(int) {
+		if armed {
+			return
+		}
+		armed = true
+		saveTimer.Update(func(n int) int { return n + 1 })
+		cx.AfterFunc(600*time.Millisecond, func() {
+			cx.Post(func() {
+				armed = false
+				saveLayout(store.Layout)
+			})
+		})
+	})
+	core.Watch(cx, func() int {
+		return int(theme.Get()[0]) + int(scale.Get()*100) + int(lineH.Get()*100) + int(cellW.Get()*100)
+	}, func(int) {
+		saveSettings(lookSettings{Theme: theme.Get(), Scale: scale.Get(), LineHeight: lineH.Get(), CellWidth: cellW.Get()})
+	})
+}

@@ -80,6 +80,7 @@ func TestLiveUI(t *testing.T) {
 	}
 	t.Setenv("HERDR_RELAY", "off")
 	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
 	app := nsgotest.Start(t, Root)
 	// A real core opens in the grid: wait for the terminal list, pick the
 	// first agent row, and the live screen comes in.
