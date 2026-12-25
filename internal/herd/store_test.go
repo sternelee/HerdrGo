@@ -25,6 +25,10 @@ type storeFakeCore struct {
 	mu      sync.Mutex
 	methods []string
 	params  []json.RawMessage
+	// hook, when set, answers a call instead of the default reply:
+	// result on success, errObj as the JSON-RPC error object, or ok false
+	// to fall through. It must not call back into fc.
+	hook func(method string, params json.RawMessage) (result any, errObj map[string]any, ok bool)
 }
 
 func newStoreFakeCore(t *testing.T) *storeFakeCore {
@@ -86,13 +90,31 @@ func (fc *storeFakeCore) serve(c net.Conn) {
 		fc.mu.Lock()
 		fc.methods = append(fc.methods, msg.Method)
 		fc.params = append(fc.params, msg.Params)
+		hook := fc.hook
 		fc.mu.Unlock()
 		if len(msg.ID) > 0 && string(msg.ID) != "null" {
 			result := any(map[string]any{})
-			if msg.Method == "terminal.list" {
+			switch msg.Method {
+			case "terminal.list":
 				result = map[string]any{"terminals": []any{}, "machines": []any{}}
+			case "doc.get":
+				result = map[string]any{"version": 0, "value": nil}
+			case "doc.set":
+				result = map[string]any{"version": 0}
 			}
-			json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": result})
+			var errObj map[string]any
+			if hook != nil {
+				if r, e, ok := hook(msg.Method, msg.Params); ok {
+					result, errObj = r, e
+				}
+			}
+			out := map[string]any{"jsonrpc": "2.0", "id": msg.ID}
+			if errObj != nil {
+				out["error"] = errObj
+			} else {
+				out["result"] = result
+			}
+			json.NewEncoder(w).Encode(out)
 			w.Flush()
 		}
 	}

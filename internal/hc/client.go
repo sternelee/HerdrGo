@@ -53,6 +53,7 @@ type Link interface {
 type pendingEntry struct {
 	method string
 	fn     func(result json.RawMessage, errText string)
+	fnKind func(result json.RawMessage, errText, kind string)
 }
 
 type conn struct {
@@ -243,6 +244,9 @@ func (c *Client) dispatchConn(conn *conn, line []byte, callsSide bool) {
 		Params json.RawMessage `json:"params"`
 		Error  *struct {
 			Message string `json:"message"`
+			Data    struct {
+				Kind string `json:"kind"`
+			} `json:"data"`
 		} `json:"error"`
 		Result json.RawMessage `json:"result"`
 	}
@@ -280,7 +284,10 @@ func (c *Client) dispatchConn(conn *conn, line []byte, callsSide bool) {
 		if msg.Error.Message != "" {
 			text = msg.Error.Message
 		}
-		if entry.fn != nil {
+		kind := msg.Error.Data.Kind
+		if entry.fnKind != nil {
+			entry.fnKind(nil, text, kind)
+		} else if entry.fn != nil {
 			entry.fn(nil, text)
 		} else if c.handler.Result != nil {
 			c.handler.Result(entry.method, nil, text)
@@ -292,6 +299,10 @@ func (c *Client) dispatchConn(conn *conn, line []byte, callsSide bool) {
 		// it starts the first calls (terminal.list), which need a ready
 		// state and a live connection.
 		c.setStateLocked(StateReady, "")
+	}
+	if entry.fnKind != nil {
+		entry.fnKind(msg.Result, "", "")
+		return
 	}
 	if entry.fn != nil {
 		entry.fn(msg.Result, "")
@@ -336,6 +347,23 @@ func (c *Client) CallFunc(method string, params any, fn func(result json.RawMess
 	return nil
 }
 
+// CallFuncKind is CallFunc with the RPC error's data.kind, which tells a
+// conflict from another failure.
+func (c *Client) CallFuncKind(method string, params any, fn func(result json.RawMessage, errText, kind string)) error {
+	c.mu.Lock()
+	calls := c.calls
+	if calls == nil || !calls.alive {
+		c.mu.Unlock()
+		return fmt.Errorf("closed")
+	}
+	id := c.nextID
+	c.nextID++
+	calls.pending[id] = pendingEntry{method: method, fnKind: fn}
+	c.mu.Unlock()
+	calls.send(mustJSON(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+	return nil
+}
+
 // Notify sends a notification (no reply) on the calls connection.
 func (c *Client) Notify(method string, params any) {
 	c.mu.Lock()
@@ -367,7 +395,9 @@ func (c *Client) failPending(why string) {
 	}
 	c.mu.Unlock()
 	for _, entry := range all {
-		if entry.fn != nil {
+		if entry.fnKind != nil {
+			entry.fnKind(nil, why, "")
+		} else if entry.fn != nil {
 			entry.fn(nil, why)
 		} else if c.handler.Result != nil {
 			c.handler.Result(entry.method, nil, why)

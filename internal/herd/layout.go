@@ -31,11 +31,12 @@ type Node struct {
 
 // Tab is one tab of the workspace: a tree and the pane that has focus.
 type Tab struct {
-	ID    string
-	Title string // "" means the focused pane's name
-	Root  *Node
-	Focus string // focused pane's ID
-	Zoom  string // pane ID shown alone, "" for the whole tree
+	ID      string
+	Title   string // "" means the focused pane's name
+	SpaceID string // doc space; "" or SpaceID is this app's own space
+	Root    *Node
+	Focus   string // focused pane's ID
+	Zoom    string // pane ID shown alone, "" for the whole tree
 }
 
 // Layout is the whole workspace: the tabs and which is active.

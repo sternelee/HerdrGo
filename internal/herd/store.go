@@ -91,6 +91,24 @@ type Store struct {
 	// notify, when set, replaces the scope's ShowNotification (tests).
 	notify func(core.Notification)
 
+	// Label ownership: addresses this app placed and the pane IDs its
+	// launches used, so park/label updates only touch our terminals.
+	owned      map[string]bool
+	ownedPanes map[string]bool
+	sentLabels map[string]string
+	stopping   map[string]bool
+
+	// The shared herdr-app layout document (see mirror.go).
+	docLoaded  bool
+	docBusy    bool
+	docDirty   bool
+	docReload  bool
+	docForce   bool
+	docVersion uint64
+	docSpaces  []json.RawMessage
+	docTabs    []docTabInfo
+	docLastOur string
+
 	// SavedTabs is a restored workspace waiting for the first terminal
 	// list (see persist.go).
 	SavedTabs   []*Tab
@@ -121,6 +139,10 @@ func NewStore(cx *core.Scope) *Store {
 		SeenRev:     core.NewSignal(cx, 0),
 		infos:       core.NewSignalFunc(cx, map[string]PaneInfo{}, infosEqual),
 		seen:        map[string]string{},
+		owned:       map[string]bool{},
+		ownedPanes:  map[string]bool{},
+		sentLabels:  map[string]string{},
+		stopping:    map[string]bool{},
 		atts:        map[string]*attachState{},
 		sizes:       map[string][2]int{},
 	}
@@ -227,6 +249,7 @@ func (s *Store) Connect() {
 					s.mu.Unlock()
 					if cc != nil {
 						s.refreshLists(cc)
+						s.loadDoc()
 					}
 				case hc.StateFailed:
 					s.Conn.Set(ConnFailed)
@@ -265,6 +288,8 @@ func (s *Store) onEvent(params json.RawMessage) {
 		if c != nil {
 			c.Call("terminal.list", map[string]any{"all": true})
 		}
+	case "doc":
+		s.post(func() { s.loadDoc() })
 	}
 	// An event about the open agent reads its screen at once.
 	s.pollMu.Lock()
@@ -279,8 +304,10 @@ func (s *Store) onEvent(params json.RawMessage) {
 // Select opens an agent in the focused pane of the active tab.
 // Called from UI handlers, on the engine goroutine.
 func (s *Store) Select(address string) {
+	s.markShownOwned()
 	s.Layout.OpenAddress(address)
 	s.syncPanes()
+	s.layoutChanged(nil)
 }
 
 // FocusDirection moves the focus to the pane in dir and re-syncs.
@@ -295,6 +322,7 @@ func (s *Store) FocusDirection(dir string) bool {
 // MoveTab moves tab i by delta.
 func (s *Store) MoveTab(i, delta int) {
 	s.Layout.MoveTab(i, delta)
+	s.layoutChanged(nil)
 }
 
 // FocusPane gives a pane the focus and re-syncs attaches and the chat
@@ -306,6 +334,7 @@ func (s *Store) FocusPane(paneID string) {
 
 // OpenPaneAddress shows address in a specific pane.
 func (s *Store) OpenPaneAddress(paneID, address string) {
+	s.markShownOwned()
 	t := s.Layout.ActiveTab()
 	if t == nil {
 		return
@@ -327,6 +356,7 @@ func (s *Store) OpenPaneAddress(paneID, address string) {
 	t.Focus = paneID
 	s.Layout.Version.Update(func(n int) int { return n + 1 })
 	s.syncPanes()
+	s.layoutChanged(nil)
 }
 
 // SplitFocused splits the focused pane; vertical stacks (split down). The
@@ -336,9 +366,9 @@ func (s *Store) SplitFocused(vertical bool) {
 	if t == nil {
 		return
 	}
-	p := s.Layout.Split("", vertical, s.freeAddress(t))
-	_ = p
+	s.Layout.Split("", vertical, s.freeAddress(t))
 	s.syncPanes()
+	s.layoutChanged(nil)
 }
 
 // OpenInSplit splits the focused pane and shows address in the new pane.
@@ -356,6 +386,7 @@ func (s *Store) OpenInSplit(address string, vertical bool) {
 	}
 	s.Layout.Split("", vertical, address)
 	s.syncPanes()
+	s.layoutChanged(nil)
 }
 
 // SplitPane splits a specific pane.
@@ -366,6 +397,7 @@ func (s *Store) SplitPane(paneID string, vertical bool) {
 	}
 	s.Layout.Split(paneID, vertical, s.freeAddress(t))
 	s.syncPanes()
+	s.layoutChanged(nil)
 }
 
 // freeAddress picks the first terminal not yet shown in the tab.
@@ -420,21 +452,32 @@ func (s *Store) shownPanes() map[string]bool {
 // or pane shows any more (herdr-app's close_terminals): a live terminal
 // is killed and removed (Stop), a finished one is only removed, and a
 // terminal closed only as a chat pane is left running.
-func (s *Store) stopUnshown(before map[string]bool) {
+func (s *Store) stopUnshown(before map[string]bool) map[string]bool {
 	after := s.shownAddresses()
+	stopped := map[string]bool{}
 	for addr, allChat := range before {
 		if after[addr] {
 			continue
 		}
 		if t, ok := s.findTerminal(addr); ok && t.State == "finished" {
 			s.removeTerminal(addr)
+			stopped[addr] = true
 			continue
 		}
 		if allChat {
 			continue
 		}
 		s.Stop(addr)
+		stopped[addr] = true
 	}
+	return stopped
+}
+
+// layoutChanged pushes label ownership and the shared layout document
+// after a layout mutation.
+func (s *Store) layoutChanged(exclude map[string]bool) {
+	s.syncOwnership(exclude)
+	s.requestDocSync()
 }
 
 // findTerminal returns the store's record for address.
@@ -449,18 +492,22 @@ func (s *Store) findTerminal(address string) (Terminal, bool) {
 
 // ClosePane closes a pane, folds its split and re-syncs.
 func (s *Store) ClosePane(paneID string) {
+	s.markShownOwned()
 	before := s.shownPanes()
 	s.Layout.ClosePane(paneID)
 	s.syncPanes()
-	s.stopUnshown(before)
+	stopped := s.stopUnshown(before)
+	s.layoutChanged(stopped)
 }
 
 // CloseTab closes tab i, then re-syncs.
 func (s *Store) CloseTab(i int) {
+	s.markShownOwned()
 	before := s.shownPanes()
 	s.Layout.CloseTab(i)
 	s.syncPanes()
-	s.stopUnshown(before)
+	stopped := s.stopUnshown(before)
+	s.layoutChanged(stopped)
 }
 
 // NewTab opens a new tab. With a real core it starts a shell in the
@@ -483,9 +530,11 @@ func (s *Store) NewTab() {
 			panes[0].Address = addr
 		}
 		s.syncPanes()
+		s.layoutChanged(nil)
 		return
 	}
 	s.syncPanes()
+	s.layoutChanged(nil)
 	s.spawnShell(panes[0].ID)
 }
 
@@ -493,6 +542,7 @@ func (s *Store) NewTab() {
 // ("single", "columns" or "grid"), filling it with the focused terminal
 // first, then the other live ones.
 func (s *Store) ApplyLayoutPreset(preset string) {
+	s.markShownOwned()
 	focus := ""
 	if tab := s.Layout.ActiveTab(); tab != nil {
 		if _, p := FindPane(tab, tab.Focus); p != nil {
@@ -510,6 +560,7 @@ func (s *Store) ApplyLayoutPreset(preset string) {
 	}
 	s.Layout.ApplyPreset(preset, addrs)
 	s.syncPanes()
+	s.layoutChanged(nil)
 }
 
 // SetActiveTab switches tabs and re-syncs.
@@ -546,6 +597,7 @@ func (s *Store) SetRatio(nodeID string, ratio float32) {
 // RenameTab names a tab.
 func (s *Store) RenameTab(i int, title string) {
 	s.Layout.RenameTab(i, title)
+	s.layoutChanged(nil)
 }
 
 // startPolling reads the open agent's screen: at once, then 0.2 s while
@@ -725,6 +777,7 @@ func (s *Store) PeekKeep() {
 		}
 	}
 	s.syncPanes()
+	s.layoutChanged(nil)
 }
 
 // seenKey identifies an agent's status moment, so "done" stays unseen
@@ -828,7 +881,14 @@ func (s *Store) NewAgent(name, cwd string) {
 			s.armPendingExpiry()
 		}
 	}
-	params := map[string]any{"name": name}
+	tabID, paneID := s.launchTarget("")
+	if s.ownedPanes == nil {
+		s.ownedPanes = map[string]bool{}
+	}
+	if paneID != "" {
+		s.ownedPanes[paneID] = true
+	}
+	params := map[string]any{"name": name, "labels": launchLabels(tabID, paneID)}
 	if cwd != "" {
 		params["cwd"] = cwd
 	}
@@ -856,7 +916,14 @@ func (s *Store) spawnShell(paneID string) {
 	s.pendingPane = paneID
 	s.pendingOpen = false
 	s.armPendingExpiry()
-	params := map[string]any{"name": "shell"}
+	tabID, target := s.launchTarget(paneID)
+	if s.ownedPanes == nil {
+		s.ownedPanes = map[string]bool{}
+	}
+	if target != "" {
+		s.ownedPanes[target] = true
+	}
+	params := map[string]any{"name": "shell", "labels": launchLabels(tabID, target)}
 	if cwd != "" {
 		params["cwd"] = cwd
 	}
@@ -918,6 +985,11 @@ func (s *Store) armPendingExpiry() {
 // applyTerminals stores a fresh snapshot, prunes panes whose terminals
 // are gone, adopts a just-started terminal and re-syncs attaches.
 func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
+	s.markShownOwned()
+	verBefore := 0
+	if s.Layout != nil && s.Layout.Version != nil {
+		verBefore = s.Layout.Version.Get()
+	}
 	prev := s.Terminals.Get()
 	prevSet := map[string]bool{}
 	prevWords := map[string]string{}
@@ -966,9 +1038,18 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 		}
 	}
 	s.listsLoaded = true
+	if s.adoptLabeled(terms) {
+		s.syncPanes()
+	}
 	s.notifyTransitions(terms, prevWords)
 	s.syncPanes()
 	s.observePanes()
+	s.syncOwnership(nil)
+	if s.Layout.Version != nil && s.Layout.Version.Get() != verBefore {
+		s.requestDocSync()
+	} else if !s.docLoaded {
+		s.requestDocSync()
+	}
 }
 
 // notifyTransitions posts a system notification when an agent the user
@@ -1032,6 +1113,10 @@ func (s *Store) Stop(address string) {
 	if demo || c == nil || address == "" {
 		return
 	}
+	if s.stopping == nil {
+		s.stopping = map[string]bool{}
+	}
+	s.stopping[address] = true
 	c.CallFunc("terminal.kill", map[string]any{"terminal": address}, func(_ json.RawMessage, _ string) {
 		s.rmRetry(c, address, 0)
 	})
@@ -1046,6 +1131,10 @@ func (s *Store) removeTerminal(address string) {
 	if demo || c == nil || address == "" {
 		return
 	}
+	if s.stopping == nil {
+		s.stopping = map[string]bool{}
+	}
+	s.stopping[address] = true
 	s.rmAttempt(c, address, 0)
 }
 

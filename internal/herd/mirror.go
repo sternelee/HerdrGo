@@ -1,0 +1,840 @@
+package herd
+
+// Sharing the workspace with Herdr.app: terminals carry herdr.space,
+// herdr.tab, herdr.seen, herdr.launch and where labels, and the layout
+// lives in the "herdr-app" document shared with every Herdr client.
+
+import (
+	"encoding/json"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+
+	"sternelee/herdr-go/internal/hc"
+)
+
+const (
+	// HerdrDocName is Herdr.app's shared layout document.
+	HerdrDocName = "herdr-app"
+	// HerdrSpaceID and HerdrSpaceName are HerdrGo's fixed space: its
+	// layout has tabs, not spaces, so everything it shows lives here.
+	HerdrSpaceID   = "herdrgo"
+	HerdrSpaceName = "HerdrGo"
+
+	labelHerdrSpace  = "herdr.space"
+	labelHerdrTab    = "herdr.tab"
+	labelHerdrSeen   = "herdr.seen"
+	labelHerdrLaunch = "herdr.launch"
+	labelWhere       = "where"
+)
+
+type docNode struct {
+	ID       string      `json:"id"`
+	Type     string      `json:"type"`
+	Content  *docContent `json:"content,omitempty"`
+	Children []docNode   `json:"children,omitempty"`
+	Active   string      `json:"active,omitempty"`
+}
+
+type docContent struct {
+	Terminal *string `json:"terminal,omitempty"`
+}
+
+type docTab struct {
+	ID   string  `json:"id"`
+	Name string  `json:"name"`
+	Root docNode `json:"root"`
+}
+
+type docSpace struct {
+	ID     string   `json:"id"`
+	Name   string   `json:"name"`
+	Folder string   `json:"folder"`
+	Tabs   []docTab `json:"tabs"`
+}
+
+func labelValue(labels hc.Labels, key string) string {
+	for _, l := range labels {
+		if l.Key == key {
+			return l.Value
+		}
+	}
+	return ""
+}
+
+func labelsMap(labels hc.Labels) map[string]string {
+	m := make(map[string]string, len(labels))
+	for _, l := range labels {
+		m[l.Key] = l.Value
+	}
+	return m
+}
+
+func labelsFromMap(m map[string]string) hc.Labels {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make(hc.Labels, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, hc.Label{Key: k, Value: m[k]})
+	}
+	return out
+}
+
+func labelSet(labels hc.Labels, updates map[string]string) bool {
+	seen := map[string]bool{}
+	for _, l := range labels {
+		if want, ok := updates[l.Key]; ok {
+			if l.Value != want {
+				return false
+			}
+			seen[l.Key] = true
+		}
+	}
+	return len(seen) == len(updates)
+}
+
+func canonicalLabels(m map[string]string) string {
+	b, _ := json.Marshal(m)
+	return string(b)
+}
+
+// setTerminalLabels keeps the store's record in step with the labels sent
+// to the core.
+func (s *Store) setTerminalLabels(address string, labels map[string]string) {
+	list := s.Terminals.Get()
+	changed := false
+	for i := range list {
+		if list[i].Address != address {
+			continue
+		}
+		next := labelsFromMap(labels)
+		if string(mustLabelsJSON(list[i].Labels)) != string(mustLabelsJSON(next)) {
+			list[i].Labels = next
+			changed = true
+		}
+		break
+	}
+	if changed {
+		s.Terminals.Set(list)
+	}
+}
+
+func mustLabelsJSON(labels hc.Labels) []byte {
+	b, _ := json.Marshal(labels)
+	return b
+}
+
+func (s *Store) tabDocName(tab *Tab, index int) string {
+	if tab.Title != "" {
+		return tab.Title
+	}
+	return strconv.Itoa(index + 1)
+}
+
+// spaceFolder is the focused pane's folder, else home.
+func (s *Store) spaceFolder() string {
+	if cwd := s.inheritCwd(); cwd != "" {
+		return cwd
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return home
+	}
+	return ""
+}
+
+// launchLabels are the labels a terminal.run call carries so Herdr.app can
+// group the terminal before the layout document catches up.
+func launchLabels(tabID, paneID string) map[string]any {
+	return map[string]any{
+		labelHerdrSpace:  HerdrSpaceID,
+		labelHerdrTab:    tabID,
+		labelHerdrSeen:   "0",
+		labelHerdrLaunch: paneID,
+	}
+}
+
+// launchTarget picks the tab and pane a new terminal will show in.
+func (s *Store) launchTarget(paneID string) (tabID, pane string) {
+	tab := s.Layout.ActiveTab()
+	pane = paneID
+	if tab == nil {
+		return "", pane
+	}
+	if pane == "" {
+		if _, p := FindPane(tab, tab.Focus); p != nil {
+			pane = p.ID
+		} else {
+			pane = tab.Focus
+		}
+	}
+	for _, t := range s.Layout.Tabs {
+		if paneID != "" {
+			if _, p := FindPane(t, paneID); p != nil {
+				return t.ID, pane
+			}
+			continue
+		}
+		if t == tab {
+			return t.ID, pane
+		}
+	}
+	return tab.ID, pane
+}
+
+// markShownOwned remembers terminals this app is showing before a layout
+// change can hide them, so they are parked rather than left mislabeled.
+func (s *Store) markShownOwned() {
+	terms := s.Terminals.Get()
+	if len(terms) == 0 {
+		return
+	}
+	for _, tab := range s.Layout.Tabs {
+		if tab.SpaceID != "" && tab.SpaceID != HerdrSpaceID {
+			continue
+		}
+		for _, p := range AllPanes(tab) {
+			if p.Address == "" {
+				continue
+			}
+			for _, t := range terms {
+				if t.Address != p.Address || !t.Live() {
+					continue
+				}
+				sp := labelValue(t.Labels, labelHerdrSpace)
+				if sp == "" || sp == HerdrSpaceID {
+					if s.owned == nil {
+						s.owned = map[string]bool{}
+					}
+					s.owned[t.Address] = true
+				}
+				break
+			}
+		}
+	}
+}
+
+type ownedPlace struct {
+	tabID   string
+	tabName string
+}
+
+// syncOwnership pushes the placement labels for live terminals: shown
+// terminals get herdr.space/herdr.tab/where, and a kept-alive terminal no
+// pane shows is parked with empty space and tab values.
+func (s *Store) syncOwnership(exclude map[string]bool) {
+	s.mu.Lock()
+	c, demo := s.client, s.demo
+	s.mu.Unlock()
+	if demo || c == nil {
+		return
+	}
+	if s.owned == nil {
+		s.owned = map[string]bool{}
+	}
+	if s.sentLabels == nil {
+		s.sentLabels = map[string]string{}
+	}
+	placement := map[string]ownedPlace{}
+	ownIndex := 0 // position within our own space, not among external tabs
+	for _, tab := range s.Layout.Tabs {
+		if tab.SpaceID != "" && tab.SpaceID != HerdrSpaceID {
+			continue
+		}
+		name := s.tabDocName(tab, ownIndex)
+		ownIndex++
+		for _, p := range AllPanes(tab) {
+			if p.Address == "" {
+				continue
+			}
+			if _, ok := placement[p.Address]; !ok {
+				placement[p.Address] = ownedPlace{tabID: tab.ID, tabName: name}
+			}
+		}
+	}
+	terms := s.Terminals.Get()
+	live := map[string]bool{}
+	for _, term := range terms {
+		if !term.Live() {
+			continue
+		}
+		live[term.Address] = true
+		if exclude[term.Address] || s.stopping[term.Address] {
+			continue
+		}
+		sp := labelValue(term.Labels, labelHerdrSpace)
+		if sp != "" && sp != HerdrSpaceID {
+			continue // another client's terminal
+		}
+		place, shown := placement[term.Address]
+		if !s.owned[term.Address] {
+			switch {
+			case shown:
+				s.owned[term.Address] = true
+			case sp == HerdrSpaceID:
+				s.owned[term.Address] = true
+			case labelValue(term.Labels, labelHerdrLaunch) != "" && s.ownedPanes[labelValue(term.Labels, labelHerdrLaunch)]:
+				s.owned[term.Address] = true
+			default:
+				continue // an unlabeled background worker stays hidden
+			}
+		}
+		var updates map[string]string
+		if shown {
+			updates = map[string]string{
+				labelHerdrSpace: HerdrSpaceID,
+				labelHerdrTab:   place.tabID,
+				labelWhere:      HerdrSpaceName + " / " + place.tabName,
+			}
+		} else {
+			updates = map[string]string{
+				labelHerdrSpace: "",
+				labelHerdrTab:   "",
+			}
+		}
+		key := canonicalLabels(updates)
+		if s.sentLabels[term.Address] == key {
+			continue
+		}
+		if labelSet(term.Labels, updates) {
+			s.sentLabels[term.Address] = key
+			continue
+		}
+		merged := labelsMap(term.Labels)
+		for k, v := range updates {
+			merged[k] = v
+		}
+		c.CallFunc("terminal.label", map[string]any{"terminal": term.Address, "labels": merged}, func(json.RawMessage, string) {})
+		s.sentLabels[term.Address] = key
+		s.setTerminalLabels(term.Address, merged)
+	}
+	// Keep only live addresses in the bookkeeping maps.
+	for addr := range s.sentLabels {
+		if !live[addr] {
+			delete(s.sentLabels, addr)
+		}
+	}
+	for addr := range s.stopping {
+		if !live[addr] {
+			delete(s.stopping, addr)
+		}
+	}
+}
+
+// --- shared layout document ---
+
+func (s *Store) ownSpace() docSpace {
+	sp := docSpace{ID: HerdrSpaceID, Name: HerdrSpaceName, Folder: s.spaceFolder(), Tabs: []docTab{}}
+	for _, tab := range s.Layout.Tabs {
+		if tab.SpaceID != "" && tab.SpaceID != HerdrSpaceID {
+			continue
+		}
+		sp.Tabs = append(sp.Tabs, docTab{ID: tab.ID, Name: tab.Title, Root: docNodeFromLayout(tab.Root)})
+	}
+	return sp
+}
+
+func docNodeFromLayout(n *Node) docNode {
+	if n == nil {
+		return docNode{Type: "block", Content: &docContent{Terminal: stringPtr("")}}
+	}
+	if n.Pane != nil {
+		id := n.Pane.ID
+		if id == "" {
+			id = n.ID
+		}
+		return docNode{ID: id, Type: "block", Content: &docContent{Terminal: stringPtr(n.Pane.Address)}}
+	}
+	typ := "row"
+	if n.Vertical {
+		typ = "column"
+	}
+	children := make([]docNode, 0, 2)
+	if n.A != nil {
+		children = append(children, docNodeFromLayout(n.A))
+	}
+	if n.B != nil {
+		children = append(children, docNodeFromLayout(n.B))
+	}
+	return docNode{ID: n.ID, Type: typ, Children: children}
+}
+
+func stringPtr(s string) *string { return &s }
+
+func (s *Store) layoutNodeFromDoc(n docNode) *Node {
+	switch n.Type {
+	case "block":
+		if n.Content != nil && n.Content.Terminal != nil {
+			id := n.ID
+			if id == "" {
+				id = s.Layout.id("p")
+			}
+			return &Node{ID: id, Pane: &Pane{ID: id, Address: *n.Content.Terminal}}
+		}
+	case "row", "column":
+		var kids []*Node
+		for _, child := range n.Children {
+			if c := s.layoutNodeFromDoc(child); c != nil {
+				kids = append(kids, c)
+			}
+		}
+		return s.combineNodes(kids, n.Type == "column", n.ID)
+	case "stack":
+		var chosen *docNode
+		for i := range n.Children {
+			if n.Active != "" && n.Children[i].ID == n.Active {
+				chosen = &n.Children[i]
+				break
+			}
+		}
+		if chosen == nil && len(n.Children) > 0 {
+			chosen = &n.Children[0]
+		}
+		if chosen != nil {
+			return s.layoutNodeFromDoc(*chosen)
+		}
+	}
+	return nil
+}
+
+func (s *Store) combineNodes(kids []*Node, vertical bool, id string) *Node {
+	if len(kids) == 0 {
+		if id == "" {
+			id = s.Layout.id("n")
+		}
+		return &Node{ID: id, Pane: &Pane{ID: s.Layout.id("p")}}
+	}
+	root := kids[0]
+	for i := 1; i < len(kids); i++ {
+		root = &Node{ID: s.Layout.id("n"), Vertical: vertical, Ratio: 0.5, A: root, B: kids[i]}
+	}
+	return root
+}
+
+func collectPaneAddresses(n *Node, out *[]string) {
+	if n == nil {
+		return
+	}
+	if n.Pane != nil {
+		if n.Pane.Address != "" {
+			*out = append(*out, n.Pane.Address)
+		}
+		return
+	}
+	collectPaneAddresses(n.A, out)
+	collectPaneAddresses(n.B, out)
+}
+
+type docTabInfo struct {
+	SpaceID   string
+	SpaceName string
+	ID        string
+	Name      string
+	Root      *Node
+	Addresses []string
+}
+
+func rawSpaceID(raw json.RawMessage) string {
+	var sp struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &sp)
+	return sp.ID
+}
+
+func parseDocSpaces(value json.RawMessage) []json.RawMessage {
+	if len(value) == 0 || strings.TrimSpace(string(value)) == "null" {
+		return nil
+	}
+	var doc struct {
+		Spaces []json.RawMessage `json:"spaces"`
+	}
+	if json.Unmarshal(value, &doc) != nil {
+		return nil
+	}
+	return doc.Spaces
+}
+
+func (s *Store) parseDocTabs(spacesRaw []json.RawMessage) []docTabInfo {
+	var out []docTabInfo
+	for _, raw := range spacesRaw {
+		var sp docSpace
+		if json.Unmarshal(raw, &sp) != nil || sp.ID == "" {
+			continue
+		}
+		for _, tab := range sp.Tabs {
+			root := s.layoutNodeFromDoc(tab.Root)
+			if root == nil {
+				continue
+			}
+			var addrs []string
+			collectPaneAddresses(root, &addrs)
+			id := tab.ID
+			if id == "" {
+				id = s.Layout.id("tab")
+			}
+			out = append(out, docTabInfo{SpaceID: sp.ID, SpaceName: sp.Name, ID: id, Name: tab.Name, Root: root, Addresses: addrs})
+		}
+	}
+	return out
+}
+
+func (s *Store) tabFromDoc(dt docTabInfo) *Tab {
+	space := dt.SpaceID
+	if space == HerdrSpaceID {
+		space = ""
+	}
+	tab := &Tab{ID: dt.ID, Title: dt.Name, SpaceID: space, Root: dt.Root}
+	if tab.ID == "" {
+		tab.ID = s.Layout.id("tab")
+	}
+	var panes []*Pane
+	var walkPanes func(n *Node)
+	walkPanes = func(n *Node) {
+		if n == nil {
+			return
+		}
+		if n.Pane != nil {
+			panes = append(panes, n.Pane)
+			return
+		}
+		walkPanes(n.A)
+		walkPanes(n.B)
+	}
+	walkPanes(tab.Root)
+	if len(panes) > 0 {
+		tab.Focus = panes[0].ID
+	}
+	return tab
+}
+
+// applyDocTabs brings Herdr.app's layout into the local workspace. A fresh
+// workspace adopts the document's tabs; otherwise missing external tabs are
+// added without disturbing local ones. Returns whether the layout changed.
+func (s *Store) applyDocTabs(tabs []docTabInfo) bool {
+	if len(tabs) == 0 {
+		return false
+	}
+	shown := s.shownAddresses()
+	fresh := len(shown) == 0
+	changed := false
+	existingID := map[string]bool{}
+	for _, t := range s.Layout.Tabs {
+		existingID[t.ID] = true
+	}
+	if fresh {
+		var restored []*Tab
+		for _, dt := range tabs {
+			if len(dt.Addresses) == 0 {
+				continue
+			}
+			tab := s.tabFromDoc(dt)
+			if existingID[tab.ID] && len(restored) > 0 {
+				tab.ID = s.Layout.id("tab")
+			}
+			restored = append(restored, tab)
+			existingID[tab.ID] = true
+			for _, a := range dt.Addresses {
+				shown[a] = true
+			}
+		}
+		if len(restored) > 0 {
+			s.Layout.Tabs = restored
+			s.Layout.Active = 0
+			s.Layout.bump()
+			return true
+		}
+	}
+	for _, dt := range tabs {
+		if dt.SpaceID == HerdrSpaceID {
+			continue // our own space is the local layout
+		}
+		if len(dt.Addresses) == 0 || existingID[dt.ID] {
+			continue
+		}
+		missing := false
+		for _, a := range dt.Addresses {
+			if !shown[a] {
+				missing = true
+				break
+			}
+		}
+		if !missing {
+			continue
+		}
+		tab := s.tabFromDoc(dt)
+		s.Layout.Tabs = append(s.Layout.Tabs, tab)
+		existingID[tab.ID] = true
+		for _, a := range dt.Addresses {
+			shown[a] = true
+		}
+		changed = true
+	}
+	if changed {
+		s.Layout.bump()
+	}
+	return changed
+}
+
+func (s *Store) tabIDTaken(id string) bool {
+	for _, t := range s.Layout.Tabs {
+		if t.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// adoptLabeled adds live terminals labeled with herdr.space that neither
+// the local layout nor the document shows (Herdr.app's reconcile).
+func (s *Store) adoptLabeled(terms []Terminal) bool {
+	shown := s.shownAddresses()
+	changed := false
+	for _, term := range terms {
+		if !term.Live() || term.Address == "" || shown[term.Address] {
+			continue
+		}
+		space := labelValue(term.Labels, labelHerdrSpace)
+		if space == "" || space == HerdrSpaceID {
+			continue // parked, hidden worker, or our own parked layout
+		}
+		labelTab := labelValue(term.Labels, labelHerdrTab)
+		var existing *Tab
+		if labelTab != "" {
+			for _, t := range s.Layout.Tabs {
+				if t.ID == labelTab {
+					existing = t
+					break
+				}
+			}
+		}
+		// An external label only joins a tab it owns; a colliding local
+		// tab gets a fresh tab instead of stealing its pane.
+		if existing != nil && space != HerdrSpaceID && existing.SpaceID != space {
+			existing = nil
+		}
+		paneID := s.Layout.id("p")
+		if existing == nil {
+			title := ""
+			if where := labelValue(term.Labels, labelWhere); where != "" {
+				if i := strings.LastIndex(where, " / "); i >= 0 {
+					title = strings.TrimSpace(where[i+3:])
+				}
+			}
+			tabID := labelTab
+			if tabID == "" || s.tabIDTaken(tabID) {
+				tabID = s.Layout.id("tab")
+			}
+			tab := &Tab{
+				ID: tabID, Title: title, SpaceID: space,
+				Root:  &Node{ID: s.Layout.id("n"), Pane: &Pane{ID: paneID, Address: term.Address}},
+				Focus: paneID,
+			}
+			s.Layout.Tabs = append(s.Layout.Tabs, tab)
+		} else {
+			// Same tab: use an empty pane, else split beside the tree.
+			var empty *Pane
+			for _, p := range AllPanes(existing) {
+				if p.Address == "" {
+					empty = p
+					break
+				}
+			}
+			if empty != nil {
+				empty.Address = term.Address
+				empty.Chat = false
+				existing.Focus = empty.ID
+			} else {
+				leaf := &Node{ID: s.Layout.id("n"), Pane: &Pane{ID: paneID, Address: term.Address}}
+				existing.Root = &Node{ID: s.Layout.id("n"), Ratio: 0.5, A: existing.Root, B: leaf}
+				existing.Focus = paneID
+			}
+		}
+		shown[term.Address] = true
+		changed = true
+	}
+	if changed {
+		s.Layout.bump()
+	}
+	return changed
+}
+
+func (s *Store) docOurCanonical() string {
+	for _, raw := range s.docSpaces {
+		if rawSpaceID(raw) != HerdrSpaceID {
+			continue
+		}
+		var sp docSpace
+		if json.Unmarshal(raw, &sp) == nil {
+			if b, err := json.Marshal(sp); err == nil {
+				return string(b)
+			}
+		}
+		return string(raw)
+	}
+	return ""
+}
+
+func (s *Store) mergeOwnSpace(our json.RawMessage) []json.RawMessage {
+	out := make([]json.RawMessage, 0, len(s.docSpaces)+1)
+	replaced := false
+	for _, raw := range s.docSpaces {
+		if rawSpaceID(raw) == HerdrSpaceID {
+			if !replaced {
+				out = append(out, our)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, raw)
+	}
+	if !replaced {
+		out = append(out, our)
+	}
+	return out
+}
+
+// loadDoc reads the shared document (without writing local changes back).
+func (s *Store) loadDoc() {
+	s.mu.Lock()
+	c, demo := s.client, s.demo
+	s.mu.Unlock()
+	if demo || c == nil {
+		return
+	}
+	if s.docBusy {
+		s.docReload = true
+		return
+	}
+	s.docBusy = true
+	s.getDoc(c, 0)
+}
+
+// requestDocSync reads the document if needed, then writes HerdrGo's space.
+func (s *Store) requestDocSync() {
+	s.mu.Lock()
+	c, demo := s.client, s.demo
+	s.mu.Unlock()
+	if demo || c == nil {
+		return
+	}
+	s.docDirty = true
+	if s.docBusy {
+		return
+	}
+	s.docBusy = true
+	if !s.docLoaded {
+		s.getDoc(c, 0)
+		return
+	}
+	s.writeDoc(c, 0)
+}
+
+func (s *Store) finishDoc() {
+	s.docBusy = false
+	s.docForce = false
+	if s.docDirty || s.docReload {
+		s.docReload = false
+		s.mu.Lock()
+		c, demo := s.client, s.demo
+		s.mu.Unlock()
+		if !demo && c != nil {
+			s.docBusy = true
+			if !s.docLoaded {
+				s.getDoc(c, 0)
+			} else {
+				s.writeDoc(c, 0)
+			}
+		}
+	}
+}
+
+func (s *Store) getDoc(c *hc.Client, attempt int) {
+	err := c.CallFuncKind("doc.get", map[string]any{"name": HerdrDocName, "on": nil}, func(raw json.RawMessage, errText, errKind string) {
+		s.post(func() {
+			if errText != "" {
+				s.docBusy = false
+				return
+			}
+			var reply struct {
+				Version uint64          `json:"version"`
+				Value   json.RawMessage `json:"value"`
+			}
+			_ = json.Unmarshal(raw, &reply)
+			s.docVersion = reply.Version
+			s.docSpaces = parseDocSpaces(reply.Value)
+			s.docLastOur = s.docOurCanonical()
+			s.docLoaded = true
+			s.docTabs = s.parseDocTabs(s.docSpaces)
+			if s.applyDocTabs(s.docTabs) {
+				s.syncPanes()
+			}
+			s.syncOwnership(nil)
+			if s.docDirty {
+				s.writeDoc(c, attempt)
+				return
+			}
+			s.finishDoc()
+		})
+	})
+	if err != nil {
+		s.docBusy = false
+	}
+}
+
+func (s *Store) writeDoc(c *hc.Client, attempt int) {
+	s.docDirty = false
+	ourSpace := s.ownSpace()
+	our, _ := json.Marshal(ourSpace)
+	if !s.docForce && string(our) == s.docLastOur {
+		s.finishDoc()
+		return
+	}
+	spaces := s.mergeOwnSpace(our)
+	params := map[string]any{
+		"name":    HerdrDocName,
+		"on":      nil,
+		"version": s.docVersion,
+		"value":   map[string]any{"spaces": spaces},
+	}
+	err := c.CallFuncKind("doc.set", params, func(raw json.RawMessage, errText, errKind string) {
+		s.post(func() {
+			if errText == "" {
+				var reply struct {
+					Version *uint64 `json:"version"`
+				}
+				_ = json.Unmarshal(raw, &reply)
+				if reply.Version != nil {
+					s.docVersion = *reply.Version
+				}
+				s.docSpaces = spaces
+				s.docLastOur = string(our)
+				s.docForce = false
+				if s.docDirty {
+					s.writeDoc(c, attempt)
+					return
+				}
+				s.finishDoc()
+				return
+			}
+			if errKind == "conflict" || strings.Contains(strings.ToLower(errText), "conflict") {
+				if attempt >= 5 {
+					s.docDirty = false
+					s.finishDoc()
+					return
+				}
+				s.docDirty = true
+				s.docForce = true
+				s.getDoc(c, attempt+1)
+				return
+			}
+			s.finishDoc()
+		})
+	})
+	if err != nil {
+		s.docBusy = false
+	}
+}
