@@ -469,6 +469,98 @@ func (s *Store) shownPanes() map[string]bool {
 	return shown
 }
 
+// closeExited closes the panes whose terminal exited on its own and drops
+// a tab left with no pane, as herdr-app does when a shell ends. A pane
+// that is only a chat view of the terminal is left alone so its transcript
+// stays readable. It returns the addresses whose panes it closed.
+func (s *Store) closeExited(gone map[string]bool) map[string]bool {
+	if len(gone) == 0 {
+		return nil
+	}
+	closed := map[string]bool{}
+	var kept []*Tab
+	changed := false
+	for _, t := range s.Layout.Tabs {
+		if !tabShowsGone(t, gone) {
+			kept = append(kept, t)
+			continue
+		}
+		changed = true
+		for _, p := range AllPanes(t) {
+			if p.Address != "" && gone[p.Address] {
+				closed[p.Address] = true
+			}
+		}
+		root := dropGonePanes(t.Root, gone)
+		if root == nil {
+			continue // the tab's last pane went: the tab closes with it
+		}
+		t.Root = root
+		if _, p := FindPane(t, t.Focus); p == nil {
+			if rest := AllPanes(t); len(rest) > 0 {
+				t.Focus = rest[0].ID
+			}
+		}
+		if t.Zoom != "" {
+			if _, p := FindPane(t, t.Zoom); p == nil {
+				t.Zoom = ""
+			}
+		}
+		kept = append(kept, t)
+	}
+	if !changed {
+		return nil
+	}
+	s.Layout.Tabs = kept
+	if s.Layout.Active >= len(s.Layout.Tabs) {
+		s.Layout.Active = len(s.Layout.Tabs) - 1
+	}
+	if s.Layout.Active < 0 {
+		s.Layout.Active = 0
+	}
+	s.Layout.bump()
+	return closed
+}
+
+// exitedOnItsOwn reports whether a terminal's program ended by itself:
+// the core reports reason "exited" with its exit code.
+func exitedOnItsOwn(t Terminal) bool {
+	return t.State == "finished" && (t.Reason == "exited" || t.ExitCode != nil)
+}
+
+// tabShowsGone reports whether the tab has a pane showing a gone terminal.
+func tabShowsGone(t *Tab, gone map[string]bool) bool {
+	for _, p := range AllPanes(t) {
+		if p.Address != "" && gone[p.Address] && !p.Chat {
+			return true
+		}
+	}
+	return false
+}
+
+// dropGonePanes removes the leaves showing gone terminals from a pane
+// tree, folding splits closed; nil when nothing is left.
+func dropGonePanes(n *Node, gone map[string]bool) *Node {
+	if n == nil {
+		return nil
+	}
+	if n.Pane != nil {
+		if n.Pane.Address != "" && gone[n.Pane.Address] && !n.Pane.Chat {
+			return nil
+		}
+		return n
+	}
+	n.A = dropGonePanes(n.A, gone)
+	n.B = dropGonePanes(n.B, gone)
+	switch {
+	case n.A == nil:
+		return n.B
+	case n.B == nil:
+		return n.A
+	}
+	return n
+}
+
 // stopUnshown ends the terminals that were shown before a close and no tab
 // or pane shows any more (herdr-app's close_terminals): a live terminal
 // is killed and removed (Stop), a finished one is only removed, and a
@@ -1150,6 +1242,25 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 			fresh = append(fresh, t.Address)
 		}
 	}
+	// gone are the terminals that were live and ended on their own (the
+	// user typed exit, or an agent quit): their panes close and a tab
+	// left with no pane closes with them. A terminal that finished some
+	// other way keeps its pane showing the last screen.
+	gone := map[string]bool{}
+	if s.listsLoaded {
+		now := map[string]Terminal{}
+		for _, t := range terms {
+			now[t.Address] = t
+		}
+		for _, t := range prev {
+			if !t.Live() || t.Address == "" || live[t.Address] {
+				continue
+			}
+			if n, ok := now[t.Address]; ok && exitedOnItsOwn(n) {
+				gone[t.Address] = true
+			}
+		}
+	}
 	// First list after a restart: bring the saved workspace back.
 	if !s.listsLoaded && len(s.SavedTabs) > 0 {
 		tabs := s.SavedTabs
@@ -1180,6 +1291,12 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 	}
 	s.listsLoaded = true
 	if s.adoptLabeled(terms) {
+		s.syncPanes()
+	}
+	if closed := s.closeExited(gone); len(closed) > 0 {
+		for addr := range closed {
+			s.removeTerminal(addr)
+		}
 		s.syncPanes()
 	}
 	s.notifyTransitions(terms, prevWords)
