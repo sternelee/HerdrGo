@@ -1262,7 +1262,7 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 			if !t.Live() || t.Address == "" || live[t.Address] {
 				continue
 			}
-			if n, ok := now[t.Address]; ok && exitedOnItsOwn(n) {
+			if n, ok := now[t.Address]; !ok || exitedOnItsOwn(n) {
 				gone[t.Address] = true
 			}
 		}
@@ -1281,6 +1281,14 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 		s.pruneDeadDocTabs(live)
 	}
 	if s.listsLoaded {
+		// Close exited/vanished terminals before pruning clears their pane
+		// addresses, so a tab left with no pane closes with it.
+		if closed := s.closeExited(gone); len(closed) > 0 {
+			for addr := range closed {
+				s.removeTerminal(addr)
+			}
+			s.syncPanes()
+		}
 		s.Layout.PruneAddress(known)
 		if len(fresh) > 0 {
 			addr := fresh[0]
@@ -1297,12 +1305,6 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 	}
 	s.listsLoaded = true
 	if s.adoptLabeled(terms) {
-		s.syncPanes()
-	}
-	if closed := s.closeExited(gone); len(closed) > 0 {
-		for addr := range closed {
-			s.removeTerminal(addr)
-		}
 		s.syncPanes()
 	}
 	s.notifyTransitions(terms, prevWords)
