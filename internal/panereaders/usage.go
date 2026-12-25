@@ -1,0 +1,990 @@
+package panereaders
+
+// Usage-limit detection, ported from alma's
+// server-go/internal/herdr/pane_health.go: an agent that hit its provider's
+// or plan's quota is not "done", and a pane that sits at a limit banner is
+// not waiting for the person. Read from the tail of a screen, or from the
+// final turn of a transcript (a Claude synthetic/API rate_limit record, a
+// Codex error or exhausted rate_limits, a pi/omp stopReason=error).
+
+import (
+	"math"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Canonical usage-limit window kinds.
+const (
+	UsageLimitWindow5h      = "5h"
+	UsageLimitWindowSession = "session"
+	UsageLimitWindowDaily   = "daily"
+	UsageLimitWindowWeekly  = "weekly"
+	UsageLimitWindowMonthly = "monthly"
+)
+
+// UsageLimitInfo describes a detected provider/plan usage limit on a pane.
+type UsageLimitInfo struct {
+	Message    string
+	ResetText  string
+	ResetAt    int64  // Unix ms; 0 when unknown
+	WindowKind string // "5h" | "session" | "daily" | "weekly" | "monthly" | ""
+}
+
+// Equal reports whether two UsageLimitInfo pointers carry identical values.
+func (u *UsageLimitInfo) Equal(other *UsageLimitInfo) bool {
+	if u == nil || other == nil {
+		return u == other
+	}
+	return u.Message == other.Message && u.ResetText == other.ResetText && u.ResetAt == other.ResetAt && u.WindowKind == other.WindowKind
+}
+
+// IncidentKey returns a stable key identifying one usage-limit incident on a
+// pane so cancelling or firing an auto-snooze does not re-arm on redecoration.
+func (u *UsageLimitInfo) IncidentKey() string {
+	if u == nil {
+		return ""
+	}
+	if u.ResetAt > 0 {
+		return "at:" + strconv.FormatInt(u.ResetAt/60_000, 10)
+	}
+	if t := normalizeIncidentPart(u.ResetText); t != "" {
+		return "txt:" + t
+	}
+	if m := normalizeIncidentPart(u.Message); m != "" {
+		return "msg:" + m
+	}
+	return ""
+}
+
+var (
+	healthAnsiRe = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+
+	// High-signal usage limit banners printed by coding agents. Deliberately
+	// specific so ordinary code/discussion mentioning "usage limit" never matches.
+	reUsageLimitStrong = regexp.MustCompile(`(?i)(?:^|[\s■⚠✕✗•·│:(])(?:you['’]ve hit your (?:(?:monthly|weekly|daily|\d+-hour|session)\s+)?(?:usage\s+)?limit\b|you have hit your (?:(?:monthly|weekly|daily|\d+-hour|session)\s+)?(?:usage\s+)?limit\b|(?:claude\s+|codex\s+)?(?:\d+-hour\s+)?usage limit reached\b|\d+-hour limit reached\b|(?:monthly|weekly|daily) limit reached\b|usage_limit_reached\b|out of (?:its|your) allowance\b)`)
+	reUsageLimitError  = regexp.MustCompile(`(?i)(?:usage_limit_reached|rate_limit_exceeded|rate_limit_error|usage limit reached|hit your (?:(?:monthly|weekly|daily|\d+-hour|session)\s+)?(?:usage\s+)?limit|(?:monthly|weekly|daily) limit reached|out of (?:its|your) allowance|quota exceeded|insufficient_quota|too many requests|429\b.*(?:rate|limit|quota|rejected|too many|allowance))`)
+	reScreenLimitMark  = regexp.MustCompile(`(?i)^(?:[■⚠✕✗!]\s*|(?:api\s+)?error:\s*)(?:.*(?:rate limit|usage limit|quota exceeded|too many requests|out of (?:its|your) allowance|429\b|hit your (?:(?:monthly|weekly|daily|\d+-hour|session)\s+)?(?:usage\s+)?limit).*)`)
+	reBillingQuota     = regexp.MustCompile(`(?i)(?:insufficient[_\s]quota|out of credits|credit balance is too low|insufficient (?:balance|credits?)|billing hard limit|check your (?:plan and )?billing)`)
+
+	// Window kind extraction patterns (precedence: monthly > weekly > daily > 5h > session).
+	reWindowMonthly = regexp.MustCompile(`(?i)\b(?:monthly|30[- ]?days?\s+(?:usage\s+|rate\s+)?(?:limit|quota|allowance|window)|per[- ]?month)\b`)
+	reWindowWeekly  = regexp.MustCompile(`(?i)\b(?:weekly|7[- ]?days?\s+(?:usage\s+|rate\s+)?(?:limit|quota|allowance|window)|per[- ]?week)\b`)
+	reWindowDaily   = regexp.MustCompile(`(?i)\b(?:daily|24[- ]?(?:hours?|hrs?)\s+(?:usage\s+|rate\s+)?(?:limit|quota|allowance|window)|per[- ]?day)\b`)
+	reWindow5h      = regexp.MustCompile(`(?i)\b(?:5[- ]?(?:hours?|hrs?)|5h\s+(?:usage\s+|rate\s+)?(?:limit|quota|allowance|window))\b`)
+	reWindowSession = regexp.MustCompile(`(?i)\b(?:session\s+(?:usage\s+|rate\s+)?(?:limit|quota|allowance|window)|\d+[- ]?(?:hours?|hrs?)\s+(?:usage\s+|rate\s+)?(?:limit|quota|allowance|window))\b`)
+
+	// Reset time extraction patterns.
+	reRetryAfterHTTP  = regexp.MustCompile(`(?i)\bretry[-_\s]?after\s*[:=]\s*([A-Z][a-z]{2},\s+\d{1,2}\s+[A-Z][a-z]{2}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT)`)
+	reRetryAfterDur   = regexp.MustCompile(`(?i)\bretry[-_\s]?after\s*[:=]\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)?\b`)
+	reJSONResetsAt    = regexp.MustCompile(`(?i)"resets_?at"\s*:\s*(\d{9,13})\b`)
+	reJSONResetsAtISO = regexp.MustCompile(`(?i)"resets_?at"\s*:\s*"([^"]+)"`)
+	reJSONResetsInSec = regexp.MustCompile(`(?i)"(?:resets_in_seconds|retry_after_seconds)"\s*:\s*(\d+(?:\.\d+)?)\b`)
+	reResetIn         = regexp.MustCompile(`(?i)\b(?:try again|resets?)\s+in\s+(?:(\d+)\s*(?:days?|d)\b(?:\s*(?:,\s*and\b|,|\band\b)\s*|\s+)?)?(?:(\d+)\s*(?:hours?|hrs?|h)\b(?:\s*(?:,\s*and\b|,|\band\b)\s*|\s+)?)?(?:(\d+)\s*(?:minutes?|mins?|m)\b(?:\s*(?:,\s*and\b|,|\band\b)\s*|\s+)?)?(?:(\d+)\s*(?:seconds?|secs?|s)\b)?`)
+	reResetAt         = regexp.MustCompile(`(?i)\b(?:try again\s+(?:at|on|before|after)|not asked again\s+(?:before|until|after|at)|available again\s+(?:at|on|after|before)|resets?(?:\s+(?:at|on))?)\s+(\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:[+-]\d{2}:?\d{2})?|[A-Za-z]{3,9}\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{4})?(?:,?\s+at)?,?\s+(?:\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm))|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})(?:\s*(?:\(([^)]+)\)|((?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?|Z)\b))?`)
+	reFixedZone       = regexp.MustCompile(`(?i)^(?:UTC|GMT)(?:\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?)?$`)
+	reOrdSuffix       = regexp.MustCompile(`(\d+)(?:st|nd|rd|th)\b`)
+	reDateAtSep       = regexp.MustCompile(`(?i),?\s+at\s+`)
+	reModelSwitchRow  = regexp.MustCompile(`(?i)^(?:(?:default\s+|session-only\s+)?model:\s+\S|model\s+changed\s+to\b|set\s+model\s+to\b)`)
+
+	// Prompt rows that delimit the live composer vs previous user messages on screen.
+	reLivePromptRow = regexp.MustCompile(`^[>❯›]\s*$`)
+	reSentPromptRow = regexp.MustCompile(`^[>❯›]\s+\S`)
+)
+
+func stripHealthAnsi(s string) string {
+	return healthAnsiRe.ReplaceAllString(s, "")
+}
+
+func isHealthRule(s string) bool {
+	if len([]rune(s)) < 4 {
+		return false
+	}
+	for _, r := range s {
+		if !strings.ContainsRune("─━═-_╭╮╰╯┌┐└┘│", r) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseZoneLocation resolves an IANA zone ("America/Los_Angeles") or a
+// fixed UTC/GMT offset ("UTC+8", "GMT-5:30", "Z").
+func parseZoneLocation(tzName string) *time.Location {
+	tz := strings.TrimSpace(tzName)
+	if tz == "" {
+		return nil
+	}
+	if strings.EqualFold(tz, "Z") || strings.EqualFold(tz, "UTC") || strings.EqualFold(tz, "GMT") {
+		return time.UTC
+	}
+	if m := reFixedZone.FindStringSubmatch(tz); m != nil {
+		if m[1] == "" {
+			return time.UTC
+		}
+		h, _ := strconv.Atoi(m[2])
+		min := 0
+		if m[3] != "" {
+			min, _ = strconv.Atoi(m[3])
+		}
+		off := (h*60 + min) * 60
+		if m[1] == "-" {
+			off = -off
+		}
+		return time.FixedZone(tz, off)
+	}
+	if loaded, err := time.LoadLocation(tz); err == nil {
+		return loaded
+	}
+	return nil
+}
+
+const (
+	monthDayPastWindow   = 45 * 24 * time.Hour
+	monthDayFutureWindow = 180 * 24 * time.Hour
+)
+
+// NormalizeWindowKind maps a canonical or provider-specific window identifier
+// to one of "5h" | "session" | "daily" | "weekly" | "monthly", or "".
+func NormalizeWindowKind(raw string) string {
+	k := strings.ToLower(strings.TrimSpace(raw))
+	if k == "" {
+		return ""
+	}
+	switch k {
+	case UsageLimitWindow5h, "five_hour", "fivehour", "five-hour", "5-hour":
+		return UsageLimitWindow5h
+	case UsageLimitWindowSession:
+		return UsageLimitWindowSession
+	case UsageLimitWindowDaily, "one_day", "oneday", "1d", "24h", "day":
+		return UsageLimitWindowDaily
+	case UsageLimitWindowWeekly, "seven_day", "sevenday", "7d", "week":
+		return UsageLimitWindowWeekly
+	case UsageLimitWindowMonthly, "thirty_day", "thirtyday", "30d", "month":
+		return UsageLimitWindowMonthly
+	}
+	switch {
+	case strings.Contains(k, "monthly") || strings.Contains(k, "thirty_day") || strings.Contains(k, "30_day"):
+		return UsageLimitWindowMonthly
+	case strings.Contains(k, "weekly") || strings.Contains(k, "seven_day") || strings.Contains(k, "7_day"):
+		return UsageLimitWindowWeekly
+	case strings.Contains(k, "daily") || strings.Contains(k, "one_day") || strings.Contains(k, "24_hour"):
+		return UsageLimitWindowDaily
+	case strings.Contains(k, "five_hour") || strings.Contains(k, "5_hour"):
+		return UsageLimitWindow5h
+	case strings.Contains(k, "session"):
+		return UsageLimitWindowSession
+	}
+	return ""
+}
+
+func windowKindFromMinutes(mins float64) string {
+	switch {
+	case mins >= 25*1440:
+		return UsageLimitWindowMonthly
+	case mins >= 5*1440:
+		return UsageLimitWindowWeekly
+	case mins >= 1440:
+		return UsageLimitWindowDaily
+	case mins >= 240 && mins <= 360:
+		return UsageLimitWindow5h
+	case mins > 0:
+		return UsageLimitWindowSession
+	default:
+		return ""
+	}
+}
+
+func windowKindRank(kind string) int {
+	switch kind {
+	case UsageLimitWindowMonthly:
+		return 5
+	case UsageLimitWindowWeekly:
+		return 4
+	case UsageLimitWindowDaily:
+		return 3
+	case UsageLimitWindow5h:
+		return 2
+	case UsageLimitWindowSession:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// ParseUsageLimitWindowKind extracts a canonical quota window kind from text
+// with precedence: monthly > weekly > daily > 5h > session.
+func ParseUsageLimitWindowKind(text string) string {
+	if text == "" {
+		return ""
+	}
+	switch {
+	case reWindowMonthly.MatchString(text):
+		return UsageLimitWindowMonthly
+	case reWindowWeekly.MatchString(text):
+		return UsageLimitWindowWeekly
+	case reWindowDaily.MatchString(text):
+		return UsageLimitWindowDaily
+	case reWindow5h.MatchString(text):
+		return UsageLimitWindow5h
+	case reWindowSession.MatchString(text):
+		return UsageLimitWindowSession
+	default:
+		return ""
+	}
+}
+
+func formatResetTarget(target, now time.Time) string {
+	t := target.In(now.Location())
+	if t.Year() == now.Year() && t.YearDay() == now.YearDay() {
+		return t.Format("3:04 PM")
+	}
+	return t.Format("Jan 2 3:04 PM")
+}
+
+func resolveMonthDayYear(ref time.Time, month time.Month, day, hour, min int, loc *time.Location) time.Time {
+	cand := time.Date(ref.Year(), month, day, hour, min, 0, 0, loc)
+	if cand.Before(ref.Add(-monthDayPastWindow)) {
+		cand = cand.AddDate(1, 0, 0)
+	} else if cand.After(ref.Add(monthDayFutureWindow)) {
+		cand = cand.AddDate(-1, 0, 0)
+	}
+	return cand
+}
+
+func parseResetAtMatch(m []string, now time.Time) (string, int64) {
+	raw := strings.TrimSpace(m[1])
+	tzName := strings.TrimSpace(m[2])
+	if tzName == "" {
+		tzName = strings.TrimSpace(m[3])
+	}
+	loc := now.Location()
+	validTZ := false
+	if tzName != "" {
+		if loaded := parseZoneLocation(tzName); loaded != nil {
+			loc = loaded
+			validTZ = true
+		}
+	}
+	display := raw
+	if validTZ {
+		display = raw + " (" + tzName + ")"
+	}
+	ref := now.In(loc)
+	cleaned := reOrdSuffix.ReplaceAllString(raw, "$1")
+	cleaned = reDateAtSep.ReplaceAllString(cleaned, " ")
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	upper := strings.ToUpper(cleaned)
+
+	// Full RFC3339 with embedded offset (e.g. "2026-12-19T15:00:00-08:00").
+	if t, err := time.Parse(time.RFC3339Nano, cleaned); err == nil {
+		return display, t.UnixMilli()
+	}
+	// ISO-like date+time formats ("2026-12-16 11:30", "2026-12-16T11:30:00").
+	isoLayouts := []string{
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04",
+		"2006-01-02 15:04",
+	}
+	for _, layout := range isoLayouts {
+		if t, err := time.ParseInLocation(layout, cleaned, loc); err == nil {
+			return display, t.UnixMilli()
+		}
+	}
+	// Full date + time formats ("Dec 16, 2026 3:06 PM", "December 16, 2026 3:06 PM").
+	fullLayouts := []string{
+		"Jan 2, 2006 3:04 PM",
+		"Jan 2, 2006 3:04PM",
+		"Jan 2, 2006 3 PM",
+		"Jan 2, 2006 3PM",
+		"Jan 2, 2006 15:04",
+		"Jan 2 2006 3:04 PM",
+		"Jan 2 2006 3:04PM",
+		"Jan 2 2006 3 PM",
+		"Jan 2 2006 3PM",
+		"Jan 2 2006 15:04",
+		"January 2, 2006 3:04 PM",
+		"January 2, 2006 3:04PM",
+		"January 2, 2006 3 PM",
+		"January 2, 2006 3PM",
+		"January 2, 2006 15:04",
+		"January 2 2006 3:04 PM",
+		"January 2 2006 3:04PM",
+		"January 2 2006 3 PM",
+		"January 2 2006 3PM",
+		"January 2 2006 15:04",
+	}
+	for _, layout := range fullLayouts {
+		if t, err := time.ParseInLocation(layout, cleaned, loc); err == nil {
+			return display, t.UnixMilli()
+		}
+		if t, err := time.ParseInLocation(layout, upper, loc); err == nil {
+			return display, t.UnixMilli()
+		}
+	}
+
+	mdLayouts := []string{
+		"Jan 2 3:04 PM",
+		"Jan 2 3:04PM",
+		"Jan 2 3 PM",
+		"Jan 2 3PM",
+		"Jan 2 15:04",
+		"Jan 2, 3:04 PM",
+		"Jan 2, 3:04PM",
+		"Jan 2, 3 PM",
+		"Jan 2, 3PM",
+		"Jan 2, 15:04",
+		"January 2, 3:04 PM",
+		"January 2, 3:04PM",
+		"January 2, 3 PM",
+		"January 2, 3PM",
+		"January 2, 15:04",
+		"January 2 3:04 PM",
+		"January 2 3:04PM",
+		"January 2 3 PM",
+		"January 2 3PM",
+		"January 2 15:04",
+	}
+	for _, layout := range mdLayouts {
+		if t, err := time.ParseInLocation(layout, cleaned, loc); err == nil {
+			cand := resolveMonthDayYear(ref, t.Month(), t.Day(), t.Hour(), t.Minute(), loc)
+			return display, cand.UnixMilli()
+		}
+		if t, err := time.ParseInLocation(layout, upper, loc); err == nil {
+			cand := resolveMonthDayYear(ref, t.Month(), t.Day(), t.Hour(), t.Minute(), loc)
+			return display, cand.UnixMilli()
+		}
+	}
+
+	// Clock-only formats ("3:06 PM", "11:30am", "5am", "15:06").
+	clockLayouts := []string{"3:04 PM", "3:04PM", "3 PM", "3PM", "15:04"}
+	for _, layout := range clockLayouts {
+		if t, err := time.ParseInLocation(layout, upper, loc); err == nil {
+			cand := time.Date(ref.Year(), ref.Month(), ref.Day(), t.Hour(), t.Minute(), 0, 0, loc)
+			if !cand.After(ref.Add(-2 * time.Minute)) {
+				cand = cand.AddDate(0, 0, 1)
+			}
+			return display, cand.UnixMilli()
+		}
+	}
+	return display, 0
+}
+
+// ParseResetTime extracts a human reset string and Unix ms timestamp from a
+// usage-limit notice such as "or try again at 3:06 PM.",
+// "resets Dec 19 at 3pm (America/Los_Angeles)", "resets in 4d 3h",
+// "not asked again before Dec 19 15:00 UTC-8", "retry-after: 120", or JSON
+// `"resets_at": 1797652881` / `"resets_in_seconds": 3600`.
+// When multiple valid reset timestamps appear in text, the latest one is chosen.
+func ParseResetTime(text string, now time.Time) (string, int64) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	bestText := ""
+	var bestAt int64
+	fallbackText := ""
+	consider := func(txt string, at int64) {
+		if at > 0 {
+			if at > bestAt {
+				bestAt = at
+				bestText = txt
+			}
+			return
+		}
+		if fallbackText == "" && txt != "" {
+			fallbackText = txt
+		}
+	}
+	hasExactJSONAt := false
+	for _, m := range reJSONResetsAt.FindAllStringSubmatch(text, -1) {
+		if raw, err := strconv.ParseInt(m[1], 10, 64); err == nil && raw > 0 {
+			ms := raw * 1000
+			if raw >= 1e12 {
+				ms = raw
+			}
+			target := time.UnixMilli(ms).In(now.Location())
+			consider(formatResetTarget(target, now), ms)
+			hasExactJSONAt = true
+		}
+	}
+	for _, m := range reJSONResetsAtISO.FindAllStringSubmatch(text, -1) {
+		if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(m[1])); err == nil {
+			target := t.In(now.Location())
+			consider(formatResetTarget(target, now), target.UnixMilli())
+			hasExactJSONAt = true
+		}
+	}
+	if !hasExactJSONAt {
+		for _, m := range reJSONResetsInSec.FindAllStringSubmatch(text, -1) {
+			if sec, err := strconv.ParseFloat(m[1], 64); err == nil && sec > 0 {
+				target := now.Add(time.Duration(math.Round(sec*1000)) * time.Millisecond)
+				consider(formatResetTarget(target, now), target.UnixMilli())
+			}
+		}
+	}
+	for _, m := range reRetryAfterHTTP.FindAllStringSubmatch(text, -1) {
+		if t, err := time.Parse(time.RFC1123, strings.TrimSpace(m[1])); err == nil {
+			consider(formatResetTarget(t, now), t.UnixMilli())
+		}
+	}
+	for _, m := range reRetryAfterDur.FindAllStringSubmatch(text, -1) {
+		if n, err := strconv.ParseFloat(m[1], 64); err == nil && n > 0 {
+			unit := strings.ToLower(m[2])
+			var d time.Duration
+			switch {
+			case unit == "ms":
+				d = time.Duration(math.Round(n)) * time.Millisecond
+			case strings.HasPrefix(unit, "d"):
+				d = time.Duration(math.Round(n*86400)) * time.Second
+			case strings.HasPrefix(unit, "h"):
+				d = time.Duration(math.Round(n*3600)) * time.Second
+			case strings.HasPrefix(unit, "m"):
+				d = time.Duration(math.Round(n*60)) * time.Second
+			default:
+				d = time.Duration(math.Round(n*1000)) * time.Millisecond
+			}
+			if d > 0 {
+				target := now.Add(d)
+				consider(formatResetTarget(target, now), target.UnixMilli())
+			}
+		}
+	}
+	for _, m := range reResetIn.FindAllStringSubmatch(text, -1) {
+		if m[1] == "" && m[2] == "" && m[3] == "" && m[4] == "" {
+			continue
+		}
+		var d time.Duration
+		if m[1] != "" {
+			if n, err := strconv.Atoi(m[1]); err == nil {
+				d += time.Duration(n) * 24 * time.Hour
+			}
+		}
+		if m[2] != "" {
+			if n, err := strconv.Atoi(m[2]); err == nil {
+				d += time.Duration(n) * time.Hour
+			}
+		}
+		if m[3] != "" {
+			if n, err := strconv.Atoi(m[3]); err == nil {
+				d += time.Duration(n) * time.Minute
+			}
+		}
+		if m[4] != "" {
+			if n, err := strconv.Atoi(m[4]); err == nil {
+				d += time.Duration(n) * time.Second
+			}
+		}
+		if d > 0 {
+			target := now.Add(d)
+			consider(formatResetTarget(target, now), target.UnixMilli())
+		}
+	}
+	for _, m := range reResetAt.FindAllStringSubmatch(text, -1) {
+		txt, at := parseResetAtMatch(m, now)
+		consider(txt, at)
+	}
+	if bestAt > 0 {
+		return bestText, bestAt
+	}
+	return fallbackText, 0
+}
+
+// IsBillingQuotaWithoutReset reports whether u looks like a billing/credits
+// exhaustion with no reset timestamp (waiting will not lift it).
+func IsBillingQuotaWithoutReset(u *UsageLimitInfo) bool {
+	return u != nil && u.ResetAt <= 0 && reBillingQuota.MatchString(u.Message)
+}
+
+func normalizeIncidentPart(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+// ParseUsageLimitText inspects a single agent error/notice string (from a
+// transcript API error or terminal error banner) for a usage-limit message.
+func ParseUsageLimitText(text string, now time.Time, knownError bool) *UsageLimitInfo {
+	clean := strings.TrimSpace(stripHealthAnsi(text))
+	if clean == "" {
+		return nil
+	}
+	if knownError {
+		if !reUsageLimitError.MatchString(clean) && !reUsageLimitStrong.MatchString(clean) {
+			return nil
+		}
+	} else {
+		if !reUsageLimitStrong.MatchString(clean) {
+			return nil
+		}
+	}
+	msg := clean
+	if len(msg) > 280 {
+		msg = strings.TrimSpace(msg[:280]) + "…"
+	}
+	resetText, resetAt := ParseResetTime(clean, now)
+	return &UsageLimitInfo{
+		Message:    msg,
+		ResetText:  resetText,
+		ResetAt:    resetAt,
+		WindowKind: ParseUsageLimitWindowKind(clean),
+	}
+}
+
+// ParseScreenUsageLimit inspects the tail of a terminal screen (above any live
+// prompt box and after the last echoed user message) for an agent usage-limit
+// banner (e.g., Codex's "You've hit your usage limit. ... or try again at 3:06 PM.").
+func ParseScreenUsageLimit(screen string, now time.Time) *UsageLimitInfo {
+	if screen == "" {
+		return nil
+	}
+	rawLines := strings.Split(stripHealthAnsi(screen), "\n")
+	lines := make([]string, len(rawLines))
+	for i, l := range rawLines {
+		lines[i] = strings.TrimSpace(l)
+	}
+	// Stop above the live prompt / status footer at the bottom of the TUI.
+	end := len(lines)
+	for i := len(lines) - 1; i >= 0 && i >= len(lines)-10; i-- {
+		if reLivePromptRow.MatchString(lines[i]) {
+			end = i
+			break
+		}
+	}
+	// Walk upward from end collecting up to 12 meaningful lines, stopping at
+	// an echoed user message so earlier turns cannot trigger a false positive.
+	var tail []string
+	for i := end - 1; i >= 0 && len(tail) < 12; i-- {
+		l := lines[i]
+		if l == "" || isHealthRule(l) {
+			continue
+		}
+		if reSentPromptRow.MatchString(l) || reModelSwitchRow.MatchString(l) {
+			break
+		}
+		tail = append(tail, l)
+	}
+	if len(tail) == 0 {
+		return nil
+	}
+	// Reverse tail into top-to-bottom reading order.
+	for i, j := 0, len(tail)-1; i < j; i, j = i+1, j-1 {
+		tail[i], tail[j] = tail[j], tail[i]
+	}
+	// Scan for a strong usage-limit line or marked error line; join the
+	// following wrapped line(s) so "or try again at 3:06 PM." stays attached.
+	for i := len(tail) - 1; i >= 0; i-- {
+		line := tail[i]
+		if !reUsageLimitStrong.MatchString(line) && !reScreenLimitMark.MatchString(line) {
+			continue
+		}
+		parts := []string{strings.TrimLeft(line, "■⚠✕✗•·│ ")}
+		for j := i + 1; j < len(tail) && j <= i+3; j++ {
+			next := tail[j]
+			if reSentPromptRow.MatchString(next) || strings.HasPrefix(next, "Tip:") {
+				break
+			}
+			parts = append(parts, next)
+		}
+		joined := strings.TrimSpace(strings.Join(parts, " "))
+		if info := ParseUsageLimitText(joined, now, reScreenLimitMark.MatchString(line)); info != nil {
+			return info
+		}
+	}
+	return nil
+}
+
+// TranscriptUsageLimit checks the final turn of an agent's transcript for a
+// usage-limit error (Claude Code synthetic/API rate_limit message, Codex error
+// or exhausted rate_limits on an aborted turn, pi/omp stopReason=error).
+// Returns nil once a subsequent user message or normal assistant turn begins.
+func TranscriptUsageLimit(agent string, lines []string, now time.Time) *UsageLimitInfo {
+	switch agent {
+	case "claude":
+		return claudeTranscriptUsageLimit(lines, now)
+	case "codex":
+		return codexTranscriptUsageLimit(lines, now)
+	case "pi", "omp":
+		return piTranscriptUsageLimit(lines, now)
+	}
+	return nil
+}
+
+func claudeTranscriptUsageLimit(lines []string, now time.Time) *UsageLimitInfo {
+	for i := len(lines) - 1; i >= 0; i-- {
+		j := parseLine(lines[i])
+		if j == nil || j.Val("isSidechain") == true {
+			continue
+		}
+		switch j.Val("type") {
+		case "system":
+			continue
+		case "user":
+			if j.Val("isMeta") == true || j.Val("isCompactSummary") == true {
+				continue
+			}
+			// A newer user prompt was sent after any previous limit.
+			return nil
+		case "assistant":
+			msg := objOrEmpty(j.Val("message"))
+			var text strings.Builder
+			for _, blk := range blockList(msg.Val("content")) {
+				if blk.Val("type") == "text" {
+					if text.Len() > 0 {
+						text.WriteByte(' ')
+					}
+					text.WriteString(orBlank(blk.Val("text")))
+				}
+			}
+			body := strings.TrimSpace(text.String())
+			isApiErr := j.Val("isApiErrorMessage") == true
+			apiErr := orBlank(j.Val("apiError"))
+			errKind := orBlank(j.Val("error"))
+			errType := orBlank(j.Val("apiErrorType"))
+			statusNum, _ := numAt(j, "apiErrorStatus")
+			synthetic := orBlank(msg.Val("model")) == "<synthetic>"
+			limitFlag := isApiErr && (apiErr == "usage_limit_reached" || errKind == "rate_limit" || errType == "rate_limit_error" || statusNum == 429)
+			if !limitFlag && !synthetic {
+				return nil
+			}
+			info := ParseUsageLimitText(body, now, limitFlag)
+			if info == nil && limitFlag {
+				info = &UsageLimitInfo{Message: "Usage limit reached"}
+			}
+			if info == nil {
+				return nil
+			}
+			// Prefer exact Unix timestamp & window kind from quotaLimits / apiErrorParams.rate_limit_info.
+			if ms, wk := extractClaudeQuotaLimit(j); ms > 0 || wk != "" {
+				if ms > 0 {
+					info.ResetAt = ms
+					if info.ResetText == "" {
+						info.ResetText = formatResetTarget(time.UnixMilli(ms), now)
+					}
+				}
+				if wk != "" {
+					info.WindowKind = wk
+				}
+			}
+			return info
+		}
+	}
+	return nil
+}
+
+func epochToMs(raw float64) int64 {
+	if raw <= 0 || math.IsNaN(raw) || math.IsInf(raw, 0) {
+		return 0
+	}
+	if raw > 1e12 {
+		return int64(math.Round(raw))
+	}
+	return int64(math.Round(raw * 1000))
+}
+
+func extractClaudeQuotaLimit(j *Object) (int64, string) {
+	var bestReset int64
+	var bestWinMin float64
+	bestWK := ""
+	hasBest := false
+
+	consider := func(b *Object, slot string) {
+		if b == nil {
+			return
+		}
+		status := strings.ToLower(strings.TrimSpace(orBlank(b.Val("status"))))
+		if status == "allowed" || status == "ok" || status == "active" {
+			return
+		}
+		if pct, ok := numAt(b, "used_percent"); ok && pct < 100 && status != "rejected" && status != "limited" && status != "exhausted" {
+			return
+		}
+		if pct, ok := numAt(b, "usedPercent"); ok && pct < 100 && status != "rejected" && status != "limited" && status != "exhausted" {
+			return
+		}
+		var resetMs int64
+		if r, ok := numAt(b, "resetsAt"); ok && r > 0 {
+			resetMs = epochToMs(r)
+		} else if r, ok := numAt(b, "resets_at"); ok && r > 0 {
+			resetMs = epochToMs(r)
+		} else if s := strings.TrimSpace(orBlank(b.Val("resetsAt"))); s != "" {
+			if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+				resetMs = t.UnixMilli()
+			}
+		} else if s := strings.TrimSpace(orBlank(b.Val("resets_at"))); s != "" {
+			if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+				resetMs = t.UnixMilli()
+			}
+		}
+		var winMin float64
+		if wm, ok := numAt(b, "windowMinutes"); ok && wm > 0 {
+			winMin = wm
+		} else if wm, ok := numAt(b, "window_minutes"); ok && wm > 0 {
+			winMin = wm
+		}
+		wk := windowKindFromMinutes(winMin)
+		if wk == "" {
+			for _, field := range []string{"rateLimitType", "rate_limit_type", "windowKind", "window_kind", "window", "type"} {
+				if wk = NormalizeWindowKind(orBlank(b.Val(field))); wk != "" {
+					break
+				}
+			}
+		}
+		if wk == "" && slot != "" {
+			wk = NormalizeWindowKind(slot)
+		}
+		if resetMs == 0 && wk == "" {
+			return
+		}
+		if !hasBest ||
+			resetMs > bestReset ||
+			(resetMs == bestReset && winMin > bestWinMin) ||
+			(resetMs == bestReset && winMin == bestWinMin && windowKindRank(wk) > windowKindRank(bestWK)) {
+			hasBest = true
+			bestReset = resetMs
+			bestWinMin = winMin
+			bestWK = wk
+		}
+	}
+
+	var walk func(v any, slot string, depth int)
+	walk = func(v any, slot string, depth int) {
+		if v == nil || depth > 3 {
+			return
+		}
+		if arr, ok := v.([]any); ok {
+			for _, el := range arr {
+				walk(el, slot, depth+1)
+			}
+			return
+		}
+		o := objOf(v)
+		if o == nil {
+			return
+		}
+		consider(o, slot)
+		for _, k := range o.Keys() {
+			child := o.Val(k)
+			if objOf(child) != nil {
+				walk(child, k, depth+1)
+			} else if _, ok := child.([]any); ok {
+				walk(child, k, depth+1)
+			}
+		}
+	}
+
+	walk(j.Val("quotaLimits"), "", 0)
+	if p := objOf(j.Val("apiErrorParams")); p != nil {
+		walk(p.Val("rate_limit_info"), "", 0)
+	}
+	return bestReset, bestWK
+}
+
+func selectCodexExhaustedWindow(rl *Object, now time.Time) *UsageLimitInfo {
+	if rl == nil {
+		return nil
+	}
+	var bestReset int64
+	var bestWinMin float64
+	bestWK := ""
+	hasBest := false
+
+	for _, slot := range rl.Keys() {
+		if slot == "credits" {
+			continue
+		}
+		b := objOf(rl.Val(slot))
+		if b == nil {
+			continue
+		}
+		pct, ok := numAt(b, "used_percent")
+		if !ok || pct < 100 {
+			continue
+		}
+		var resetMs int64
+		if r, ok := numAt(b, "resets_at"); ok && r > 0 {
+			resetMs = epochToMs(r)
+		}
+		var winMin float64
+		if wm, ok := numAt(b, "window_minutes"); ok && wm > 0 {
+			winMin = wm
+		}
+		wk := windowKindFromMinutes(winMin)
+		if wk == "" {
+			wk = NormalizeWindowKind(slot)
+		}
+		if !hasBest ||
+			resetMs > bestReset ||
+			(resetMs == bestReset && winMin > bestWinMin) ||
+			(resetMs == bestReset && winMin == bestWinMin && windowKindRank(wk) > windowKindRank(bestWK)) {
+			hasBest = true
+			bestReset = resetMs
+			bestWinMin = winMin
+			bestWK = wk
+		}
+	}
+	if !hasBest {
+		return nil
+	}
+	info := &UsageLimitInfo{
+		Message:    "You've hit your usage limit.",
+		WindowKind: bestWK,
+	}
+	if bestReset > 0 {
+		info.ResetAt = bestReset
+		info.ResetText = formatResetTarget(time.UnixMilli(bestReset), now)
+	}
+	return info
+}
+
+func codexHasAvailableCredits(rl *Object) bool {
+	if rl == nil {
+		return false
+	}
+	credits := objOf(rl.Val("credits"))
+	if credits == nil {
+		return false
+	}
+	if credits.Val("unlimited") == true {
+		return true
+	}
+	if credits.Val("has_credits") != true {
+		return false
+	}
+	if bal, ok := numAt(credits, "balance"); ok {
+		return !math.IsNaN(bal) && !math.IsInf(bal, 0) && bal > 0
+	}
+	if raw, ok := credits.Val("balance").(string); ok {
+		cleaned := strings.TrimSpace(raw)
+		cleaned = strings.TrimPrefix(cleaned, "$")
+		cleaned = strings.ReplaceAll(cleaned, ",", "")
+		if cleaned != "" {
+			if n, err := strconv.ParseFloat(cleaned, 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) {
+				return n > 0
+			}
+		}
+	}
+	return true
+}
+
+func codexTranscriptUsageLimit(lines []string, now time.Time) *UsageLimitInfo {
+	sawAborted := false
+	sawComplete := false
+	sawAssistant := false
+	var pendingTokenLimit *UsageLimitInfo
+	for i := len(lines) - 1; i >= 0; i-- {
+		j := parseLine(lines[i])
+		if j == nil {
+			continue
+		}
+		p := objOrEmpty(j.Val("payload"))
+		typ := orBlank(p.Val("type"))
+		switch j.Val("type") {
+		case "event_msg":
+			switch typ {
+			case "error":
+				msg := orBlank(p.Val("message"))
+				if info := ParseUsageLimitText(msg, now, true); info != nil {
+					return info
+				}
+				return nil
+			case "turn_aborted":
+				reason := orBlank(p.Val("reason"))
+				msg := orBlank(p.Val("message"))
+				if info := ParseUsageLimitText(msg+" "+reason, now, true); info != nil {
+					return info
+				}
+				if strings.EqualFold(strings.TrimSpace(reason), "interrupted") {
+					return nil
+				}
+				sawAborted = true
+			case "task_complete":
+				sawComplete = true
+				if strings.TrimSpace(orBlank(p.Val("last_agent_message"))) != "" {
+					sawAssistant = true
+				}
+			case "task_started", "user_message":
+				if sawAssistant {
+					return nil
+				}
+				return pendingTokenLimit
+			case "agent_message":
+				sawAssistant = true
+				if !sawAborted {
+					return nil
+				}
+			case "item_completed":
+				if item := objOf(p.Val("item")); item != nil && orBlank(item.Val("type")) == "AgentMessage" {
+					sawAssistant = true
+					if !sawAborted {
+						return nil
+					}
+				}
+			case "token_count":
+				if !sawAborted && !sawComplete {
+					continue
+				}
+				rl := objOf(p.Val("rate_limits"))
+				if rl == nil {
+					continue
+				}
+				explicitReached := strings.TrimSpace(orBlank(rl.Val("rate_limit_reached_type"))) != "" || rl.Val("spend_control_reached") == true
+				if !explicitReached && codexHasAvailableCredits(rl) {
+					continue
+				}
+				if info := selectCodexExhaustedWindow(rl, now); info != nil {
+					if explicitReached || sawAborted {
+						return info
+					}
+					if pendingTokenLimit == nil && !sawAssistant {
+						pendingTokenLimit = info
+					}
+				}
+			}
+		case "response_item":
+			if typ == "message" && orBlank(p.Val("role")) == "assistant" {
+				sawAssistant = true
+				if !sawAborted {
+					return nil
+				}
+			}
+		}
+	}
+	if sawAssistant {
+		return nil
+	}
+	return pendingTokenLimit
+}
+
+func piTranscriptUsageLimit(lines []string, now time.Time) *UsageLimitInfo {
+	for i := len(lines) - 1; i >= 0; i-- {
+		j := parseLine(lines[i])
+		if j == nil {
+			continue
+		}
+		if j.Val("type") == "model_change" {
+			return nil
+		}
+		if j.Val("type") != "message" {
+			continue
+		}
+		m := objOrEmpty(j.Val("message"))
+		switch m.Val("role") {
+		case "user", "toolResult":
+			return nil
+		case "assistant":
+			if m.Val("stopReason") != "error" {
+				return nil
+			}
+			errMsg := orBlank(m.Val("errorMessage"))
+			if errMsg == "" {
+				for _, blk := range blockList(m.Val("content")) {
+					if blk.Val("type") == "text" {
+						errMsg += " " + orBlank(blk.Val("text"))
+					}
+				}
+			}
+			return ParseUsageLimitText(errMsg, now, true)
+		}
+	}
+	return nil
+}

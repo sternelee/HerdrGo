@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"sternelee/herdr-go/internal/hc"
+	"sternelee/herdr-go/internal/panereaders"
 
 	"github.com/nsgo-dev/nsgo/core"
 )
@@ -61,6 +62,8 @@ type Store struct {
 	Peek *core.Signal[string]
 	// SeenRev bumps when the seen state of an agent changes.
 	SeenRev *core.Signal[int]
+	// Infos is what the pane readers say of each agent, by address.
+	infos *core.Signal[map[string]PaneInfo]
 
 	client *hc.Client
 	// atts are the live attaches by terminal address.
@@ -94,6 +97,9 @@ type Store struct {
 	pollMu  sync.Mutex
 	polling string
 	cancel  chan struct{}
+
+	readers *panereaders.Readers
+	paneGen int
 }
 
 // NewStore builds the signals under cx.
@@ -111,11 +117,13 @@ func NewStore(cx *core.Scope) *Store {
 		Filter:      core.NewSignal(cx, ""),
 		Peek:        core.NewSignal(cx, ""),
 		SeenRev:     core.NewSignal(cx, 0),
+		infos:       core.NewSignalFunc(cx, map[string]PaneInfo{}, infosEqual),
 		seen:        map[string]string{},
 		atts:        map[string]*attachState{},
 		sizes:       map[string][2]int{},
 	}
 	store.Layout = NewLayout(cx)
+	store.readers = store.paneReaders()
 	return store
 }
 
@@ -888,6 +896,7 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 	s.listsLoaded = true
 	s.notifyTransitions(terms, prevWords)
 	s.syncPanes()
+	s.observePanes()
 }
 
 // notifyTransitions posts a system notification when an agent the user
@@ -919,7 +928,9 @@ func (s *Store) notifyTransitions(terms []Terminal, prevWords map[string]string)
 			title = t.Address
 		}
 		body := word
-		if t.Status != nil {
+		if p := s.PaneInfo(t.Address).Permission; word == "blocked" && p != nil && p.Question != "" {
+			body = p.Question
+		} else if t.Status != nil {
 			if t.Status.Msg != "" {
 				body = t.Status.Msg
 			} else if t.Status.Title != "" {
