@@ -57,6 +57,67 @@ func lookMul(sig *core.Signal[float32]) float32 {
 	return 1
 }
 
+// bindGridKeys binds the terminal's special keys to the grid's focus
+// scope. A View's OnKeyDown only fires when that view itself has the
+// focus; with the hidden text field holding it, FocusWithin bindings are
+// what delivers Enter, arrows, Tab, Ctrl chords and friends.
+func bindGridKeys(cx *core.Scope, ref *core.Ref, handler func(core.KeyEvent) bool) {
+	// Keys with modifiers and named keys. Letters with Control are the
+	// terminal's control characters; with Alt they are ESC-prefixed.
+	// Enter, Backspace and Space are the text field's own: OnSubmit sends
+	// CR, OnKeyPress sends DEL and committed text includes spaces. Binding
+	// them here too would send each key twice.
+	named := []string{
+		"tab", "escape",
+		"left", "right", "up", "down", "home", "end", "pageup", "pagedown",
+		"delete", "insert",
+		"f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+	}
+	letters := "abcdefghijklmnopqrstuvwxyz0123456789"
+	var keys []string
+	for _, k := range named {
+		keys = append(keys, k, "shift+"+k, "alt+"+k)
+	}
+	for i := 0; i < len(letters); i++ {
+		c := string(letters[i])
+		keys = append(keys, "ctrl+"+c, "ctrl+shift+"+c, "alt+"+c, "meta+"+c, "ctrl+alt+"+c)
+	}
+	keys = append(keys, "ctrl+space", "ctrl+enter", "ctrl+backspace", "shift+enter", "alt+enter", "alt+backspace",
+		"ctrl+@", "ctrl+[", "ctrl+]", "ctrl+^", "ctrl+_", "ctrl+?")
+	for _, key := range keys {
+		key := key
+		cx.OnKeyWith(key, core.KeyOptions{When: core.KeyAlways, FocusWithin: ref, Repeat: true}, func() {
+			ev := keyEventFromName(key)
+			handler(ev)
+		})
+	}
+}
+
+// keyEventFromName rebuilds the KeyEvent a binding fires for, from its
+// normalized shortcut string ("ctrl+shift+c", "left", "alt+up").
+func keyEventFromName(shortcut string) core.KeyEvent {
+	var mods core.Modifiers
+	key := shortcut
+	for {
+		switch {
+		case strings.HasPrefix(key, "ctrl+"):
+			mods.Control = true
+			key = key[len("ctrl+"):]
+		case strings.HasPrefix(key, "shift+"):
+			mods.Shift = true
+			key = key[len("shift+"):]
+		case strings.HasPrefix(key, "alt+"):
+			mods.Alt = true
+			key = key[len("alt+"):]
+		case strings.HasPrefix(key, "meta+"):
+			mods.Platform = true
+			key = key[len("meta+"):]
+		default:
+			return core.KeyEvent{Key: key, Modifiers: mods}
+		}
+	}
+}
+
 // isPrintableKey reports whether a key types a character the hidden text
 // field will commit: letters, digits, symbols and space, with no Control,
 // Alt or Command held (those are terminal control sequences or the app's
@@ -116,8 +177,9 @@ type gridState struct {
 	mouseLast cellPos
 
 	// The hidden text field that commits typed text (any layout, IME).
-	input    *core.Ref
-	inputSig *core.Signal[string]
+	input     *core.Ref
+	inputSig  *core.Signal[string]
+	keysBound bool
 }
 
 var gridStates = map[string]*gridState{}
@@ -196,6 +258,92 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 		return selectionText(screen, a, b)
 	}
 
+	// Special keys are bound with FocusWithin: the hidden text field holds
+	// the keyboard focus (so the platform delivers real typed text), and a
+	// View's own OnKeyDown only fires on the focused view itself — it never
+	// bubbles. FocusWithin bindings fire while the grid or anything inside
+	// it has the focus, which is exactly the terminal's keyboard scope.
+	keyHandler := func(e core.KeyEvent) bool {
+		mods := term.Mods{Shift: e.Modifiers.Shift, Ctrl: e.Modifiers.Control, Alt: e.Modifiers.Alt}
+
+		copyNow := func() {
+			if text := selectText(); text != "" {
+				copyTextToClipboard(cx, text)
+				return
+			}
+			copyTextToClipboard(cx, store.GridText(address))
+		}
+		pasteNow := func() {
+			readTextFromClipboard(cx, func(text string) {
+				if text != "" {
+					store.GridPaste(address, text)
+					scrollToBottom()
+				}
+			})
+		}
+		if e.Modifiers.Platform {
+			switch e.Key {
+			case "c":
+				copyNow()
+				return true
+			case "v":
+				pasteNow()
+				return true
+			case "a":
+				selectAllInGrid(store, address)
+				return true
+			}
+			return false
+		}
+		if e.Modifiers.Control && e.Modifiers.Shift {
+			switch e.Key {
+			case "c":
+				copyNow()
+				return true
+			case "v":
+				pasteNow()
+				return true
+			case "a":
+				selectAllInGrid(store, address)
+				return true
+			}
+		}
+		// PageUp/PageDown walk the scrollback on the main screen; a
+		// full-screen program owns them.
+		screen := store.GridScreen(address)
+		if (e.Key == "pageup" || e.Key == "pagedown") && (screen == nil || !screen.Alt) {
+			h := core.Points(400)
+			if b, ok := ref.Bounds(); ok {
+				h = b.Size.Height
+			}
+			dy := h * 0.9
+			if e.Key == "pageup" {
+				dy = -dy
+			}
+			ref.ScrollBy(core.Point{Y: dy})
+			return true
+		}
+		if e.Key == "escape" {
+			selStart.Set(cellPos{})
+			selEnd.Set(cellPos{})
+		}
+		// Printable characters are committed by the hidden text field's
+		// OnChange (real layout/IME text); everything else goes to the
+		// program as the bytes a terminal sends.
+		if isPrintableKey(e) {
+			return true
+		}
+		store.GridInput(address, e.Key, mods)
+		scrollToBottom()
+		return true
+	}
+	// Bind the grid's special keys once per attach; Render can run again
+	// when the tab tree rebuilds, and rebinding would stack handlers.
+	if !st.keysBound {
+		st.keysBound = true
+		bindGridKeys(cx, ref, keyHandler)
+	}
+
 	return core.View{
 		Style:     core.Style{FlexGrow: 1},
 		TestID:    "grid",
@@ -210,85 +358,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 			cw, ch, _, _ := gridMetrics(scaleNow())
 			store.GridSize(address, float32(b.Size.Width), float32(b.Size.Height), cw, ch)
 		},
-		OnKeyDown: func(e core.KeyEvent) bool {
-			mods := term.Mods{Shift: e.Modifiers.Shift, Ctrl: e.Modifiers.Control, Alt: e.Modifiers.Alt}
-
-			// The window's own shortcuts: copy the selection (or the
-			// screen), paste into it.
-			copyNow := func() {
-				if text := selectText(); text != "" {
-					copyTextToClipboard(cx, text)
-					return
-				}
-				copyTextToClipboard(cx, store.GridText(address))
-			}
-			pasteNow := func() {
-				readTextFromClipboard(cx, func(text string) {
-					if text != "" {
-						store.GridPaste(address, text)
-						scrollToBottom()
-					}
-				})
-			}
-			if e.Modifiers.Platform {
-				switch e.Key {
-				case "c":
-					copyNow()
-					return true
-				case "v":
-					pasteNow()
-					return true
-				case "a":
-					selectAllInGrid(store, address)
-					return true
-				}
-				return false
-			}
-			// Ctrl+Shift+C/V copy and paste on the platforms where Ctrl is
-			// the terminal's modifier.
-			if e.Modifiers.Control && e.Modifiers.Shift {
-				switch e.Key {
-				case "c":
-					copyNow()
-					return true
-				case "v":
-					pasteNow()
-					return true
-				case "a":
-					selectAllInGrid(store, address)
-					return true
-				}
-			}
-			// PageUp and PageDown walk the scrollback on the main screen;
-			// a full-screen program owns them.
-			screen := store.GridScreen(address)
-			if (e.Key == "pageup" || e.Key == "pagedown") && (screen == nil || !screen.Alt) {
-				h := core.Points(400)
-				if b, ok := ref.Bounds(); ok {
-					h = b.Size.Height
-				}
-				dy := h * 0.9
-				if e.Key == "pageup" {
-					dy = -dy
-				}
-				ref.ScrollBy(core.Point{Y: dy})
-				return true
-			}
-			if e.Key == "escape" {
-				selStart.Set(cellPos{})
-				selEnd.Set(cellPos{})
-			}
-			// Printable characters are committed by the hidden text field
-			// (OnChange) with the real text: the keyboard layout, Shift,
-			// dead keys and IMEs are all handled by the platform, not by
-			// guessing from the key's name here.
-			if isPrintableKey(e) {
-				return true
-			}
-			store.GridInput(address, e.Key, mods)
-			scrollToBottom()
-			return true
-		},
+		OnKeyDown: keyHandler,
 		OnPress: func(core.PressEvent) {
 			if st.input != nil {
 				st.input.Focus()
@@ -360,7 +430,19 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 					}
 				},
 				OnSubmit: func(string) {
-					store.GridWrite(address, []byte("\r"))
+					// Return reaches OnKeyPress on some backends and only
+					// OnSubmit on others; OnKeyPress is the single path.
+				},
+				// Backspace and Return are not text: the field reports them
+				// by name. Sending them here (not also in OnSubmit and not
+				// as FocusWithin bindings) keeps one CR/DEL per key.
+				OnKeyPress: func(key string) {
+					switch key {
+					case "Backspace":
+						store.GridWrite(address, []byte{0x7f})
+					case "Enter":
+						store.GridWrite(address, []byte("\r"))
+					}
 				},
 			},
 			// A status strip when the attach is down or coming up.
