@@ -441,11 +441,46 @@ func (s *Store) splitPane(paneID string, vertical bool) {
 func (s *Store) freeAddress(t *Tab) string {
 	shown := s.shownAddresses()
 	for _, term := range s.Terminals.Get() {
-		if term.Address != "" && !shown[term.Address] {
+		// A finished terminal is not a free terminal: handing one to a
+		// new pane leaves it on "Attaching…" for good.
+		if term.Live() && term.Address != "" && !shown[term.Address] {
 			return term.Address
 		}
 	}
 	return ""
+}
+
+// bindLaunch places a fresh terminal in the pane its herdr.launch label
+// names, when that pane is still empty. Binding by label rather than by
+// order of arrival means two splits started one after the other each land
+// in their own pane.
+func (s *Store) bindLaunch(addr string) bool {
+	term, ok := s.findTerminal(addr)
+	if !ok {
+		return false
+	}
+	launch := labelValue(term.Labels, labelHerdrLaunch)
+	if launch == "" {
+		return false
+	}
+	for _, t := range s.Layout.Tabs {
+		if _, p := FindPane(t, launch); p != nil {
+			if p.Address != "" {
+				return false
+			}
+			p.Address = addr
+			p.Chat = false
+			if t == s.Layout.ActiveTab() {
+				t.Focus = p.ID
+			}
+			if s.pendingPane == launch {
+				s.pendingPane = ""
+			}
+			s.Layout.Version.Update(func(n int) int { return n + 1 })
+			return true
+		}
+	}
+	return false
 }
 
 // shownAddresses is every terminal address any tab's panes display.
@@ -1295,8 +1330,14 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 			s.syncPanes()
 		}
 		s.Layout.PruneAddress(known)
-		if len(fresh) > 0 {
-			addr := fresh[0]
+		var rest []string
+		for _, addr := range fresh {
+			if !s.bindLaunch(addr) {
+				rest = append(rest, addr)
+			}
+		}
+		if len(rest) > 0 {
+			addr := rest[0]
 			switch {
 			case s.pendingPane != "":
 				pane := s.pendingPane
