@@ -6,6 +6,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"sternelee/herdr-go/internal/herd"
 
@@ -129,8 +130,9 @@ func Root(cx *core.Scope) core.Node {
 	relayURL := core.NewSignal(cx, normalizeRelayURL(saved.RelayURL))
 	relayOn := core.NewSignal(cx, saved.RelayOn && validRelayURL(saved.RelayURL))
 	// relayLink is what a phone opens to reach this herd, shown in Settings
-	// once relay sync is on.
+	// once relay sync is on. relayCopied briefly flips the Copy button text.
 	relayLink := core.NewSignal(cx, "")
+	relayCopied := core.NewSignal(cx, false)
 	remote := makeRemoteCtl()
 	remote.onLink = relayLink.Set
 	remote.Sync(relayURL.Get(), relayOn.Get())
@@ -202,7 +204,7 @@ func Root(cx *core.Scope) core.Node {
 	return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
 		shell,
 		peekOverlay(cx, store, theme, look),
-		settingsSheet(cx, theme, settingsOpen, termScale, chatScale, lineMul, cellMul, termFont, chatFont, relayURL, relayOn, relayLink, remote, saveLook),
+		settingsSheet(cx, theme, settingsOpen, termScale, chatScale, lineMul, cellMul, termFont, chatFont, relayURL, relayOn, relayLink, relayCopied, remote, saveLook),
 		renameSheet(cx, store, renameOpen, renameDraft),
 		machineSheet(cx, store, addMachineOpen, machineTarget, machineName),
 		palette(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, termScale, addMachineOpen),
@@ -997,7 +999,11 @@ func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal
 	termScale, chatScale, lineMul, cellMul *core.Signal[float32],
 	termFont, chatFont *core.Signal[string],
 	relayURL *core.Signal[string], relayOn *core.Signal[bool], relayLink *core.Signal[string],
+	relayCopied *core.Signal[bool],
 	remote *remoteCtl, saveNow func()) core.Node {
+	// rootCx outlives the Dynamic nodes below: a node's own scope is
+	// replaced when it re-renders, which would cancel the Copied timer.
+	rootCx := cx
 	opts := make([]ui.Option[string], 0, len(uiThemeNames()))
 	for _, name := range uiThemeNames() {
 		opts = append(opts, ui.Option[string]{Value: name, Label: name})
@@ -1163,9 +1169,30 @@ func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal
 				if link == "" {
 					return core.View{Style: core.Style{Height: core.Pt(0)}}
 				}
+				copyLabel := "Copy"
+				if relayCopied.Get() {
+					copyLabel = "Copied"
+				}
 				return core.View{Style: core.Style{Gap: 4}, Children: []core.Node{
 					core.Text{Content: "Mobile connect link", Style: core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
-					core.Text{Content: link, Style: core.Style{FontSize: 12, Color: c.Text()}, TestID: "relay-link"},
+					hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+						core.View{Selectable: true, Style: core.Style{FlexGrow: 1}, Children: []core.Node{
+							core.Text{Content: link, Style: core.Style{FontSize: 12, Color: c.Text()}, TestID: "relay-link"},
+						}},
+						ui.Button{Text: copyLabel, Label: "Copy mobile connect link", Variant: ui.ButtonSecondary, Size: ui.SizeSmall,
+							TestID: "relay-copy", OnPress: func() {
+								copyTextToClipboard(cx, link)
+								relayCopied.Set(true)
+								// Armed under rootCx.Run: a Dynamic's own owner is
+								// replaced when the label flips, which would stop
+								// the timer before it fires.
+								rootCx.Run(func() {
+									rootCx.AfterFunc(1500*time.Millisecond, func() {
+										rootCx.Post(func() { relayCopied.Set(false) })
+									})
+								})
+							}},
+					}),
 					core.Text{Content: "Open this on the phone's HerdrGo to reach this herd.", Style: core.Style{FontSize: 11, Color: c.Muted()}},
 				}}
 			}),
