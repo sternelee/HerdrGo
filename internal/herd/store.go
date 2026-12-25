@@ -278,9 +278,9 @@ func (s *Store) refreshLists(c *hc.Client) {
 // onEvent refreshes what an event touches.
 func (s *Store) onEvent(params json.RawMessage) {
 	var ev struct {
-		Type     string    `json:"type"`
-		Address  string    `json:"address"`
-		Terminal *Terminal `json:"terminal"`
+		Type    string          `json:"type"`
+		Address string          `json:"terminal"`
+		Data    json.RawMessage `json:"data"`
 	}
 	if json.Unmarshal(params, &ev) != nil {
 		return
@@ -296,12 +296,18 @@ func (s *Store) onEvent(params json.RawMessage) {
 	case "doc":
 		s.post(func() { s.loadDoc() })
 	}
-	// An event about the open agent reads its screen at once.
+	// An event about the open agent reads its screen at once. The event's
+	// data is a partial patch for some types, so only refresh with it when
+	// it is a complete terminal record; otherwise the terminal.list above
+	// brings the full one.
 	s.pollMu.Lock()
 	open := s.polling
 	s.pollMu.Unlock()
-	if ev.Address != "" && ev.Address == open && ev.Terminal != nil {
-		t := *ev.Terminal
+	if ev.Address == "" || ev.Address != open || len(ev.Data) == 0 {
+		return
+	}
+	var t Terminal
+	if json.Unmarshal(ev.Data, &t) == nil && t.Address == ev.Address && t.State != "" {
 		s.post(func() { s.refreshOne(t) })
 	}
 }
