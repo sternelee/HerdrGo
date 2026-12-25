@@ -167,8 +167,13 @@ func hashTile(s string) (bg, fg uint32) {
 // terminalProcessName picks the process a terminal runs: its foreground
 // program, else its argv[0], else its short agent name.
 func terminalProcessName(t hc.Terminal) string {
-	if t.Foreground != nil && t.Foreground.Name != "" {
-		return t.Foreground.Name
+	if t.Foreground != nil {
+		if t.Foreground.Name != "" {
+			return t.Foreground.Name
+		}
+		if len(t.Foreground.Argv) > 0 {
+			return t.Foreground.Argv[0]
+		}
 	}
 	if len(t.Argv) > 0 {
 		return t.Argv[0]
@@ -186,6 +191,9 @@ func terminalProcessName(t hc.Terminal) string {
 func terminalProgram(t hc.Terminal) program {
 	name := terminalProcessName(t)
 	if name == "" {
+		if t.Name == "shell" {
+			return shellTile
+		}
 		if t.Name != "" {
 			return program{Name: t.Name, Glyph: lucide.SquareTerminal, TileBg: 0x1d2420, TileFg: 0x5fd38d}
 		}

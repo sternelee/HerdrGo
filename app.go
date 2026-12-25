@@ -684,18 +684,24 @@ func machineColor(cx *core.Scope, m herd.Machine) core.Color {
 func terminalName(store *herd.Store, addr string) string {
 	for _, t := range store.Terminals.Get() {
 		if t.Address == addr {
-			// An explicit name wins; otherwise the program's own name
-			// ("Claude Code", "Shell"), not the prompt-like title.
-			if t.Name != "" {
-				return t.Name
-			}
-			if p := terminalProgram(t); p.Name != "" {
-				return p.Name
-			}
-			return t.DisplayName()
+			return terminalDisplayName(t)
 		}
 	}
 	return addr
+}
+
+// terminalDisplayName names a terminal by the program it runs ("Claude
+// Code", "Shell"), not the prompt-like title; a non-synthetic name is
+// the fallback. Store.spawnShell labels new tabs "shell", which is ours
+// rather than a user rename.
+func terminalDisplayName(t herd.Terminal) string {
+	if p := terminalProgram(t); p.Name != "" && p.Name != "shell" {
+		return p.Name
+	}
+	if t.Name != "" && t.Name != "shell" {
+		return t.Name
+	}
+	return t.DisplayName()
 }
 
 func terminalGlyph(store *herd.Store, addr string) *core.SVG {
@@ -999,4 +1005,4 @@ func composer(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) cor
 	})
 }
 
-func main() { nsgo.Run(Root, nsgo.WindowSize(1280, 860), nsgo.WindowMaximized()) }
+func main() { nsgo.Run(Root, nsgo.WindowMaximized()) }

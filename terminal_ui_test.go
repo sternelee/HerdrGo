@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"sternelee/herdr-go/internal/hc"
+
 	"github.com/nsgo-dev/nsgo/core"
 )
 
@@ -73,5 +75,37 @@ func TestSettingsOpensThemePicker(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(app.Texts(), " "), "Terminal theme") {
 		t.Fatal("the sheet has no theme picker title")
+	}
+}
+
+// A terminal started as "shell" still names the program it runs: the
+// sidebar and the pane icon read the same terminalProgram.
+func TestTerminalNamePrefersRunningProgram(t *testing.T) {
+	claude := hc.Terminal{
+		Name:       "shell",
+		Foreground: &hc.Foreground{Argv: []string{"/usr/local/bin/claude"}},
+	}
+	if got := terminalDisplayName(claude); got != "Claude Code" {
+		t.Fatalf("name = %q, want Claude Code", got)
+	}
+	p := terminalProgram(claude)
+	if p.Name != "Claude Code" || p.Glyph == nil {
+		t.Fatalf("program = %+v, want Claude Code with a glyph", p)
+	}
+	renamed := hc.Terminal{Name: "my build"}
+	if got := terminalDisplayName(renamed); got != "my build" {
+		t.Fatalf("renamed = %q, want my build", got)
+	}
+	programRenamed := hc.Terminal{Name: "my build", Foreground: &hc.Foreground{Argv: []string{"zsh"}}}
+	if got := terminalDisplayName(programRenamed); got != "zsh" {
+		t.Fatalf("renamed program = %q, want zsh", got)
+	}
+	// Our own "shell" name is not a user rename.
+	shell := hc.Terminal{Name: "shell"}
+	if got := terminalDisplayName(shell); got == "shell" || got != "Shell" {
+		t.Fatalf("shell = %q, want Shell", got)
+	}
+	if p := terminalProgram(shell); p.Name != "Shell" {
+		t.Fatalf("shell program = %+v, want Shell", p)
 	}
 }

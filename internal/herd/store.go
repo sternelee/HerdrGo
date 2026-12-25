@@ -397,20 +397,59 @@ func (s *Store) shownAddresses() map[string]bool {
 	return shown
 }
 
-// stopUnshown stops the addresses that were shown before a close and no
-// tab or pane shows any more (herdr-app's close_terminals).
-func (s *Store) stopUnshown(before map[string]bool) {
-	after := s.shownAddresses()
-	for addr := range before {
-		if !after[addr] {
-			s.Stop(addr)
+// shownPanes maps each displayed address to whether every pane showing it
+// is a chat pane.
+func (s *Store) shownPanes() map[string]bool {
+	shown := map[string]bool{}
+	for _, t := range s.Layout.Tabs {
+		for _, p := range AllPanes(t) {
+			if p.Address == "" {
+				continue
+			}
+			if allChat, ok := shown[p.Address]; ok {
+				shown[p.Address] = allChat && p.Chat
+			} else {
+				shown[p.Address] = p.Chat
+			}
 		}
 	}
+	return shown
+}
+
+// stopUnshown ends the terminals that were shown before a close and no tab
+// or pane shows any more (herdr-app's close_terminals): a live terminal
+// is killed and removed (Stop), a finished one is only removed, and a
+// terminal closed only as a chat pane is left running.
+func (s *Store) stopUnshown(before map[string]bool) {
+	after := s.shownAddresses()
+	for addr, allChat := range before {
+		if after[addr] {
+			continue
+		}
+		if t, ok := s.findTerminal(addr); ok && t.State == "finished" {
+			s.removeTerminal(addr)
+			continue
+		}
+		if allChat {
+			continue
+		}
+		s.Stop(addr)
+	}
+}
+
+// findTerminal returns the store's record for address.
+func (s *Store) findTerminal(address string) (Terminal, bool) {
+	for _, t := range s.Terminals.Get() {
+		if t.Address == address {
+			return t, true
+		}
+	}
+	return Terminal{}, false
 }
 
 // ClosePane closes a pane, folds its split and re-syncs.
 func (s *Store) ClosePane(paneID string) {
-	before := s.shownAddresses()
+	before := s.shownPanes()
 	s.Layout.ClosePane(paneID)
 	s.syncPanes()
 	s.stopUnshown(before)
@@ -418,7 +457,7 @@ func (s *Store) ClosePane(paneID string) {
 
 // CloseTab closes tab i, then re-syncs.
 func (s *Store) CloseTab(i int) {
-	before := s.shownAddresses()
+	before := s.shownPanes()
 	s.Layout.CloseTab(i)
 	s.syncPanes()
 	s.stopUnshown(before)
@@ -889,24 +928,16 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 	if s.prevWords == nil {
 		s.prevWords = map[string]string{}
 	}
-	// Notifications need the full snapshot: a terminal that just became
-	// finished still reports the done status the user should hear about.
-	s.notifyTransitions(terms, prevWords)
-	// Finished terminals are no longer live agents (herdr-app removes a
-	// finished terminal's pane); keep only the live ones in the store.
-	live := make([]Terminal, 0, len(terms))
-	for _, t := range terms {
-		if t.Live() {
-			live = append(live, t)
-		}
-	}
-	s.Terminals.Set(live)
+	// Keep the full snapshot: a terminal that just became finished still
+	// reports the done status the user should hear about, and its pane
+	// keeps its last screen instead of going blank.
+	s.Terminals.Set(terms)
 	if len(machines) > 0 {
 		s.Machines.Set(machines)
 	}
 	known := map[string]bool{}
 	var fresh []string
-	for _, t := range live {
+	for _, t := range terms {
 		known[t.Address] = true
 		if s.listsLoaded && !prevSet[t.Address] {
 			fresh = append(fresh, t.Address)
@@ -935,6 +966,7 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 		}
 	}
 	s.listsLoaded = true
+	s.notifyTransitions(terms, prevWords)
 	s.syncPanes()
 	s.observePanes()
 }
@@ -1005,6 +1037,29 @@ func (s *Store) Stop(address string) {
 	})
 }
 
+// removeTerminal removes a finished terminal from the core without killing
+// it.
+func (s *Store) removeTerminal(address string) {
+	s.mu.Lock()
+	c, demo := s.client, s.demo
+	s.mu.Unlock()
+	if demo || c == nil || address == "" {
+		return
+	}
+	s.rmAttempt(c, address, 0)
+}
+
+// rmAttempt calls terminal.rm once, retrying on failure.
+func (s *Store) rmAttempt(c *hc.Client, address string, attempt int) {
+	c.CallFunc("terminal.rm", map[string]any{"terminal": address}, func(_ json.RawMessage, errText string) {
+		if errText == "" {
+			s.Refresh()
+			return
+		}
+		s.rmRetry(c, address, attempt+1)
+	})
+}
+
 // rmRetry tries terminal.rm until the core accepts it (the program has
 // exited) or ~6 s pass.
 func (s *Store) rmRetry(c *hc.Client, address string, attempt int) {
@@ -1016,13 +1071,7 @@ func (s *Store) rmRetry(c *hc.Client, address string, attempt int) {
 	// arming a timer on the root scope.)
 	s.post(func() {
 		s.cx.AfterFunc(420*time.Millisecond, func() {
-			c.CallFunc("terminal.rm", map[string]any{"terminal": address}, func(_ json.RawMessage, errText string) {
-				if errText == "" {
-					s.Refresh()
-					return
-				}
-				s.rmRetry(c, address, attempt+1)
-			})
+			s.rmAttempt(c, address, attempt)
 		})
 	})
 }

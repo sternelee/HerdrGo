@@ -199,9 +199,9 @@ func liveTerm(address, word string) Terminal {
 	return t
 }
 
-// A finished terminal leaves the Terminals list and its pane is pruned, but
-// the working->done notification still fires.
-func TestFinishedTerminalPrunedButNotifies(t *testing.T) {
+// A finished terminal stays in the snapshot so its pane keeps its last
+// screen, and the working->done notification still fires.
+func TestFinishedTerminalKeptButNotifies(t *testing.T) {
 	st, eng, _ := newStoreTest(t)
 	var got []core.Notification
 	eng.do(func() {
@@ -217,15 +217,20 @@ func TestFinishedTerminalPrunedButNotifies(t *testing.T) {
 
 	eng.do(func() {
 		terms := st.Terminals.Get()
-		if len(terms) != 1 || terms[0].Address != "t2" {
-			t.Fatalf("terminals %+v, want only t2", terms)
+		if len(terms) != 2 {
+			t.Fatalf("terminals %+v, want t1 kept with t2", terms)
 		}
-		for _, tab := range st.Layout.Tabs {
-			for _, p := range AllPanes(tab) {
-				if p.Address == "t1" {
-					t.Fatalf("pane still shows finished t1")
-				}
+		found := false
+		for _, term := range terms {
+			if term.Address == "t1" {
+				found = !term.Live()
 			}
+		}
+		if !found {
+			t.Fatalf("terminals %+v, want finished t1", terms)
+		}
+		if p := PaneByAddress(st.Layout.Tabs[0], "t1"); p == nil {
+			t.Fatal("finished t1's pane was cleared")
 		}
 		if st.prevWords["t1"] != "done" {
 			t.Fatalf("prevWords[t1] = %q, want done", st.prevWords["t1"])
@@ -233,5 +238,129 @@ func TestFinishedTerminalPrunedButNotifies(t *testing.T) {
 	})
 	if len(got) != 1 || !strings.HasPrefix(got[0].ID, "herdrgo:t1:") {
 		t.Fatalf("notifications %+v, want one for t1", got)
+	}
+}
+
+// testStoreWithFakeCore connects st to a fake core over its socket.
+func testStoreWithFakeCore(t *testing.T, fc *storeFakeCore) (*Store, *afEngine, *core.ManualClock) {
+	t.Helper()
+	t.Setenv("HERDR_NOTIFY", "off")
+	clk := core.NewManualClock(time.Now())
+	eng := newAFEngine(t, clk)
+	var st *Store
+	eng.do(func() { st = NewStore(eng.cx) })
+	c := hc.NewClient(hc.Handler{})
+	if err := c.Start(fc.path, ""); err != nil {
+		t.Fatalf("start client: %v", err)
+	}
+	eng.do(func() { st.client = c })
+	t.Cleanup(func() {
+		eng.do(func() { c.Stop() })
+	})
+	return st, eng, clk
+}
+
+// waitCalled waits for method to be called on address, advancing the manual
+// clock as needed so rm retries fire.
+func waitCalled(t *testing.T, fc *storeFakeCore, clk *core.ManualClock, eng *afEngine, method, address string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for len(fc.called(method, address)) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s was never called on %s", method, address)
+		}
+		clk.Advance(500 * time.Millisecond)
+		eng.idle()
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Closing a tab ends every live pane in it: grid panes are killed and
+// removed, a live chat pane is left running, and a finished terminal is
+// removed without a kill.
+func TestCloseTabStopsAllPanesAndSkipsChatAndFinished(t *testing.T) {
+	fc := newStoreFakeCore(t)
+	st, eng, clk := testStoreWithFakeCore(t, fc)
+	eng.do(func() {
+		st.Terminals.Set([]Terminal{
+			{Address: "t1", State: "live", Name: "t1"},
+			{Address: "t2", State: "live", Name: "t2"},
+			{Address: "t3", State: "live", Name: "t3"},
+			{Address: "t4", State: "finished", Name: "t4"},
+		})
+		st.Layout.ApplyPreset("grid", []string{"t1", "t2", "t3", "t4"})
+		if p := PaneByAddress(st.Layout.ActiveTab(), "t3"); p != nil {
+			st.Layout.ToggleChat(p.ID)
+		}
+		st.CloseTab(0)
+	})
+
+	for _, addr := range []string{"t1", "t2"} {
+		fc.waitFor(t, "kill of "+addr, func() bool { return len(fc.called("terminal.kill", addr)) == 1 })
+		waitCalled(t, fc, clk, eng, "terminal.rm", addr)
+		if got := len(fc.called("terminal.kill", addr)); got != 1 {
+			t.Fatalf("%s killed %d times, want 1", addr, got)
+		}
+	}
+	if got := fc.called("terminal.kill", "t3"); len(got) != 0 {
+		t.Fatalf("chat pane t3 was killed: %s", got)
+	}
+	if got := fc.called("terminal.rm", "t3"); len(got) != 0 {
+		t.Fatalf("live chat pane t3 was removed: %s", got)
+	}
+	if got := fc.called("terminal.kill", "t4"); len(got) != 0 {
+		t.Fatalf("finished t4 was killed: %s", got)
+	}
+	waitCalled(t, fc, clk, eng, "terminal.rm", "t4")
+}
+
+// Closing a grid pane kills its live terminal, but closing a pane in chat
+// mode does not.
+func TestClosePaneSkipsChatAndStopsGrid(t *testing.T) {
+	fc := newStoreFakeCore(t)
+	st, eng, clk := testStoreWithFakeCore(t, fc)
+	var pane1, pane3 string
+	eng.do(func() {
+		st.Terminals.Set([]Terminal{
+			{Address: "t1", State: "live"},
+			{Address: "t2", State: "live"},
+			{Address: "t3", State: "live"},
+		})
+		st.Layout.ApplyPreset("grid", []string{"t1", "t2", "t3"})
+		pane1 = PaneByAddress(st.Layout.ActiveTab(), "t1").ID
+		p3 := PaneByAddress(st.Layout.ActiveTab(), "t3")
+		pane3 = p3.ID
+		st.Layout.ToggleChat(p3.ID)
+		st.ClosePane(pane1)
+	})
+	fc.waitFor(t, "kill of t1", func() bool { return len(fc.called("terminal.kill", "t1")) == 1 })
+	waitCalled(t, fc, clk, eng, "terminal.rm", "t1")
+	if got := fc.called("terminal.kill", "t2"); len(got) != 0 {
+		t.Fatalf("still-shown t2 was killed: %s", got)
+	}
+	eng.do(func() { st.ClosePane(pane3) })
+	if got := fc.called("terminal.kill", "t3"); len(got) != 0 {
+		t.Fatalf("chat pane t3 was killed: %s", got)
+	}
+	if got := fc.called("terminal.rm", "t3"); len(got) != 0 {
+		t.Fatalf("live chat pane t3 was removed: %s", got)
+	}
+}
+
+// Closing a finished terminal's pane removes it from the core without a
+// kill.
+func TestCloseFinishedPaneRemovesWithoutKill(t *testing.T) {
+	fc := newStoreFakeCore(t)
+	st, eng, clk := testStoreWithFakeCore(t, fc)
+	var pane string
+	eng.do(func() {
+		st.Terminals.Set([]Terminal{{Address: "t1", State: "finished", Name: "t1"}})
+		st.Layout.ApplyPreset("single", []string{"t1"})
+		pane = st.Layout.ActiveTab().Focus
+		st.ClosePane(pane)
+	})
+	waitCalled(t, fc, clk, eng, "terminal.rm", "t1")
+	if got := fc.called("terminal.kill", "t1"); len(got) != 0 {
+		t.Fatalf("finished t1 was killed: %s", got)
 	}
 }

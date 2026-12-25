@@ -70,6 +70,18 @@ func TestSelectAndSend(t *testing.T) {
 	}
 }
 
+// The main window opens maximized, filling the screen instead of the
+// 480x640 default.
+func TestMainRunsMaximized(t *testing.T) {
+	src, err := os.ReadFile("app.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), "nsgo.Run(Root, nsgo.WindowMaximized())") {
+		t.Fatal("main does not run the app with nsgo.WindowMaximized()")
+	}
+}
+
 // TestLiveUI connects the whole app to this machine's real herdr-core and
 // opens a terminal's grid. HERDR_LIVE=1 activates it.
 func TestLiveUI(t *testing.T) {
