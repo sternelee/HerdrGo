@@ -389,13 +389,7 @@ func (s *Store) OpenPaneAddress(paneID, address string) {
 // SplitFocused splits the focused pane; vertical stacks (split down). The
 // new pane takes the next free terminal, or is left empty.
 func (s *Store) SplitFocused(vertical bool) {
-	t := s.Layout.ActiveTab()
-	if t == nil {
-		return
-	}
-	s.Layout.Split("", vertical, s.freeAddress(t))
-	s.syncPanes()
-	s.layoutChanged(nil)
+	s.splitPane("", vertical)
 }
 
 // OpenInSplit splits the focused pane and shows address in the new pane.
@@ -418,25 +412,36 @@ func (s *Store) OpenInSplit(address string, vertical bool) {
 
 // SplitPane splits a specific pane.
 func (s *Store) SplitPane(paneID string, vertical bool) {
-	t := s.Layout.ActiveTab()
-	if t == nil {
-		return
-	}
-	s.Layout.Split(paneID, vertical, s.freeAddress(t))
-	s.syncPanes()
-	s.layoutChanged(nil)
+	s.splitPane(paneID, vertical)
 }
 
-// freeAddress picks the first terminal not yet shown in the tab.
-func (s *Store) freeAddress(t *Tab) string {
-	used := map[string]bool{}
-	for _, p := range AllPanes(t) {
-		if p.Address != "" {
-			used[p.Address] = true
-		}
+// splitPane splits paneID (the focused pane when empty). The new pane takes
+// the next terminal no pane shows, else a new shell starts in it, in the
+// folder the split pane ran in.
+func (s *Store) splitPane(paneID string, vertical bool) {
+	tab := s.Layout.ActiveTab()
+	if tab == nil {
+		return
 	}
+	// Read the folder before the split moves the focus to the new, empty
+	// pane: after it there is no terminal left to inherit one from.
+	folder := s.folderFor()
+	free := s.freeAddress(tab)
+	child := s.Layout.Split(paneID, vertical, free)
+	s.syncPanes()
+	s.layoutChanged(nil)
+	if child == nil || free != "" {
+		return
+	}
+	s.spawnShellAt(child.ID, folder)
+}
+
+// freeAddress picks the first live terminal no pane in any tab shows, so a
+// split never pulls a terminal out from under another tab.
+func (s *Store) freeAddress(t *Tab) string {
+	shown := s.shownAddresses()
 	for _, term := range s.Terminals.Get() {
-		if !used[term.Address] {
+		if term.Address != "" && !shown[term.Address] {
 			return term.Address
 		}
 	}

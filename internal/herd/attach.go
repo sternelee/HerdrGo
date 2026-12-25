@@ -137,6 +137,9 @@ func (s *Store) GridTerminal(address string) *terminal.Terminal {
 
 // GridStatus names an attach: "attached", "attaching" or "reconnecting".
 func (s *Store) GridStatus(address string) string {
+	if address == "" {
+		return "" // a pane with no terminal is empty, not attaching
+	}
 	att := s.atts[address]
 	if att == nil {
 		return "attaching"
