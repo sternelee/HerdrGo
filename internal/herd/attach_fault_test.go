@@ -1219,39 +1219,32 @@ func TestSizeControl(t *testing.T) {
 			t.Fatalf("leads=false echoed Resize: %v", rs)
 		}
 
-		// leads=true: screen follows and exactly one Resize goes back.
+		// leads=true: screen follows and sends no Resize echo back.
 		_ = h.fc.sendSizeControl(conn, 1, 60, 20, true)
 		h.waitStore("dims 60x20", func() bool { return afDims(h.store, "t7") == [2]int{60, 20} })
 		h.syncScreen(conn, 1, "t7", "LEAD-OK")
-		h.fc.wait(t, "one Resize(60,20)", func() bool {
-			rs := resizeDims(h.fc.framesFor(conn))
-			return len(rs) == base+1 && rs[base] == [2]uint16{60, 20}
-		})
 		time.Sleep(40 * time.Millisecond)
 		h.idle()
-		if rs := resizeDims(h.fc.framesFor(conn)); len(rs) != base+1 {
-			t.Fatalf("leads=true wrote extra Resize: %v", rs)
+		if rs := resizeDims(h.fc.framesFor(conn)); len(rs) != base {
+			t.Fatalf("leads=true echoed Resize: %v", rs)
 		}
 		if got := h.dims("t7"); got != [2]int{60, 20} {
 			t.Fatalf("final dims %v, want [60 20]", got)
 		}
 
-		// SizeControl racing a GridSize resize: final screen size must match
-		// the last Resize frame the core received.
+		// SizeControl racing a GridSize resize: the core's size wins and
+		// cancels the pending view Resize; no echo frame is sent.
 		h.gridSize("t7", 110, 33)
 		_ = h.fc.sendSizeControl(conn, 1, 125, 44, true)
 		h.waitStore("dims 125x44", func() bool { return afDims(h.store, "t7") == [2]int{125, 44} })
-		h.fc.wait(t, "last resize 125x44", func() bool {
-			rs := resizeDims(h.fc.framesFor(conn))
-			return len(rs) > 0 && rs[len(rs)-1] == [2]uint16{125, 44}
-		})
-		time.Sleep(60 * time.Millisecond)
+		h.syncScreen(conn, 1, "t7", "RACE-OK")
+		time.Sleep(100 * time.Millisecond)
 		h.idle()
-		finalDims := h.dims("t7")
-		rs := resizeDims(h.fc.framesFor(conn))
-		last := rs[len(rs)-1]
-		if [2]int{int(last[0]), int(last[1])} != finalDims {
-			t.Fatalf("final screen %v does not match last core Resize %v", finalDims, last)
+		if rs := resizeDims(h.fc.framesFor(conn)); len(rs) != base {
+			t.Fatalf("SizeControl race wrote Resize frames: %v", rs)
+		}
+		if got := h.dims("t7"); got != [2]int{125, 44} {
+			t.Fatalf("final dims %v, want [125 44]", got)
 		}
 	})
 
@@ -1301,17 +1294,17 @@ func TestGridSizeClamping(t *testing.T) {
 			t.Fatal("non-positive box created a terminal")
 		}
 
-		// 5x3 cells clamps to 20x5.
+		// 5x3 cells stays 5x3: the minimum matches the terminal view's.
 		h.gridSize("t9", 5, 3)
 		req := h.waitAttachN("t9", 1)
-		if req.Cols != 20 || req.Rows != 5 {
-			t.Fatalf("clamped attach %+v, want 20x5", req)
+		if req.Cols != 5 || req.Rows != 3 {
+			t.Fatalf("clamped attach %+v, want 5x3", req)
 		}
-		if err := h.fc.replyAttach(req.Conn, 1, "t9", 20, 5); err != nil {
+		if err := h.fc.replyAttach(req.Conn, 1, "t9", 5, 3); err != nil {
 			t.Fatalf("reply attach: %v", err)
 		}
-		h.waitStore("attached 20x5", func() bool {
-			return h.store.GridStatus("t9") == "attached" && afDims(h.store, "t9") == [2]int{20, 5}
+		h.waitStore("attached 5x3", func() bool {
+			return h.store.GridStatus("t9") == "attached" && afDims(h.store, "t9") == [2]int{5, 3}
 		})
 	})
 

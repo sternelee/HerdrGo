@@ -27,6 +27,9 @@ type attachState struct {
 
 	term *terminal.Terminal
 	conn *attachConn
+	// viewSized is set once the mounted terminal view has reported its own
+	// grid size (GridResized); from then on GridSize must not override it.
+	viewSized bool
 
 	// Throttle: repaints go out at most every gridFrame.
 	lastBump   time.Time
@@ -188,11 +191,11 @@ func (s *Store) GridSize(address string, width, height, cellW, cellH float32) {
 	}
 	cols := int(width / cellW)
 	rows := int(height / cellH)
-	if cols < 20 {
-		cols = 20
+	if cols < 1 {
+		cols = 1
 	}
-	if rows < 5 {
-		rows = 5
+	if rows < 1 {
+		rows = 1
 	}
 	if s.sizes == nil {
 		s.sizes = map[string][2]int{}
@@ -202,6 +205,14 @@ func (s *Store) GridSize(address string, width, height, cellW, cellH float32) {
 		// The pane measured its box: attach at that size from the start.
 		s.sizes[address] = [2]int{cols, rows}
 		s.startAttach(address)
+		return
+	}
+	att.mu.Lock()
+	viewSized := att.viewSized
+	att.mu.Unlock()
+	if viewSized {
+		// The mounted view owns the size and has reported it; a stale
+		// layout box must not resize the screen back.
 		return
 	}
 	if s.sizes[address] == [2]int{cols, rows} {
@@ -229,6 +240,11 @@ func (s *Store) GridResized(address string, cols, rows int) {
 		s.sizes = map[string][2]int{}
 	}
 	s.sizes[address] = [2]int{cols, rows}
+	if att := s.atts[address]; att != nil {
+		att.mu.Lock()
+		att.viewSized = true
+		att.mu.Unlock()
+	}
 }
 
 // GridClaim forces the attached core to receive the current size again,
@@ -474,10 +490,13 @@ func (s *Store) startAttach(address string) {
 				// The channel opened at the size terminal.attach carried;
 				// Open sends a different wanted size at once.
 				att.conn.Open(c, r)
-				// Adopt the core's size as the pane's until layout says
-				// otherwise.
+				// Adopt the core's size only when it differs from what
+				// the emulator already holds; with the initial run carrying
+				// the pane's size they match and nothing is sent.
 				if t.Cols > 0 && t.Rows > 0 && att.term != nil {
-					att.term.Resize(t.Cols, t.Rows)
+					if c, r := att.term.Size(); c != t.Cols || r != t.Rows {
+						att.term.Resize(t.Cols, t.Rows)
+					}
 				}
 				s.bumpGrid(att)
 			})
@@ -486,7 +505,7 @@ func (s *Store) startAttach(address string) {
 			// The payload aliases the stream's read buffer; push copies it.
 			att.conn.push(data)
 		},
-		OnSize: func(cols, rows uint16, leads bool) {
+		OnSize: func(cols, rows uint16, _ bool) {
 			if cols == 0 || rows == 0 {
 				return
 			}
@@ -500,11 +519,9 @@ func (s *Store) startAttach(address string) {
 				if att.term != nil {
 					att.term.Resize(int(cols), int(rows))
 				}
-				// A size this viewer leads is replied back; someone else's
-				// stands as the screen's size.
-				if leads && att.conn != nil {
-					att.conn.writeResize(int(cols), int(rows))
-				}
+				// Follow the size the core holds without echoing a Resize
+				// back, whether the core says this viewer leads or another
+				// does: the echo would feed back into size control.
 				s.bumpGrid(att)
 			})
 		},

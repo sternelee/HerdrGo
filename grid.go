@@ -43,6 +43,24 @@ func (g TerminalGrid) familyNow() string {
 	return g.Family
 }
 
+// Grid content padding shared by the terminal view and the size the store
+// is told on layout, so first attach and mounted view agree.
+const (
+	gridPadX core.Points = 6
+	gridPadY core.Points = 4
+)
+
+var gridPadding = baseterm.Padding{X: gridPadX, Y: gridPadY}
+
+// gridContentBox turns an outer pane body box into the terminal view's
+// content box (its Padding is drawn inside it; the status strip overlays
+// and takes no layout height).
+func gridContentBox(width, height core.Points) (float32, float32) {
+	w := float32(width) - 2*float32(gridPadX)
+	h := float32(height) - 2*float32(gridPadY)
+	return w, h
+}
+
 // Look settings: the line height and cell width multipliers (1 = 100%),
 // kept in package globals the grid reads; nil outside the app.
 var lookLineH, lookCellW *core.Signal[float32]
@@ -145,12 +163,22 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 	}
 
 	return core.View{
-		Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0), Direction: core.Column},
+		Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0), Direction: core.Column, Position: core.Relative},
 		OnLayout: func(b core.Bounds) {
 			// The pane measured its box: the first OnLayout starts the
 			// attach at that size; after that the mounted view owns sizing.
+			if b.Size.Width <= 0 || b.Size.Height <= 0 {
+				return
+			}
+			w, h := gridContentBox(b.Size.Width, b.Size.Height)
+			if w < 1 {
+				w = 1
+			}
+			if h < 1 {
+				h = 1
+			}
 			cw, ch, _, _ := gridMetrics(cx, scaleNow(), g.familyNow())
-			store.GridSize(address, float32(b.Size.Width), float32(b.Size.Height), cw, ch)
+			store.GridSize(address, w, h, cw, ch)
 		},
 		Children: []core.Node{
 			// A status strip when the attach is down or coming up.
@@ -158,14 +186,16 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 				store.GridRev.Get()
 				status := store.GridStatus(address)
 				if status == "attached" {
-					return core.View{Style: core.Style{Height: core.Pt(0)}}
+					return core.View{TestID: "grid-status", Style: core.Style{Position: core.Absolute, Height: core.Pt(0)}}
 				}
 				msg := "Attaching…"
 				if status == "reconnecting" {
 					msg = "Connection lost — reconnecting…"
 				}
 				return core.View{
-					Style: core.Style{Padding: core.Symmetric(2, 8), Background: core.RGB(0x161b22)},
+					TestID: "grid-status",
+					Style: core.Style{Position: core.Absolute, Top: core.Pt(0), Left: core.Pt(0), Right: core.Pt(0), ZIndex: 1,
+						Padding: core.Symmetric(2, 8), Background: core.RGB(0x161b22)},
 					Children: []core.Node{core.Text{
 						Content: msg,
 						Style:   core.Style{FontSize: 11, Color: core.RGB(0xf0b429)},
@@ -195,7 +225,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 					Theme:        th,
 					DarkTheme:    th,
 					Font:         core.Font{Family: family, Size: core.Points(12 * scale)},
-					Padding:      baseterm.Padding{X: 6, Y: 4},
+					Padding:      gridPadding,
 					AutoFocus:    true,
 					PassKeys:     gridPassKeys(),
 					Label:        "Terminal input",

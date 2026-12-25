@@ -423,9 +423,18 @@ func (s *Store) splitPane(paneID string, vertical bool) {
 	if tab == nil {
 		return
 	}
-	// Read the folder before the split moves the focus to the new, empty
-	// pane: after it there is no terminal left to inherit one from.
+	// Read the folder and the source pane's size before the split moves the
+	// focus to the new, empty pane: after it there is nothing to inherit
+	// either from.
 	folder := s.folderFor()
+	srcPane := paneID
+	if srcPane == "" {
+		srcPane = tab.Focus
+	}
+	cols, rows, sized := s.paneSize(srcPane)
+	if !sized {
+		cols, rows, sized = s.workspaceSize()
+	}
 	free := s.freeAddress(tab)
 	child := s.Layout.Split(paneID, vertical, free)
 	s.syncPanes()
@@ -433,7 +442,7 @@ func (s *Store) splitPane(paneID string, vertical bool) {
 	if child == nil || free != "" {
 		return
 	}
-	s.spawnShellAt(child.ID, folder)
+	s.spawnShellAtSize(child.ID, folder, cols, rows, sized)
 }
 
 // freeAddress picks the first live terminal no pane in any tab shows, so a
@@ -680,6 +689,7 @@ func (s *Store) NewTab() {
 		spaceID = active.SpaceID
 	}
 	folder := s.folderFor()
+	cols, rows, sized := s.workspaceSize()
 	t := s.Layout.NewTab()
 	if t == nil {
 		return
@@ -702,7 +712,7 @@ func (s *Store) NewTab() {
 	}
 	s.syncPanes()
 	s.layoutChanged(nil)
-	s.spawnShellAt(panes[0].ID, folder)
+	s.spawnShellAtSize(panes[0].ID, folder, cols, rows, sized)
 }
 
 // ApplyLayoutPreset rebuilds the active tab with a built-in layout
@@ -1034,6 +1044,7 @@ func (s *Store) NewAgent(name, cwd string) {
 	if cwd == "" {
 		cwd = s.folderFor()
 	}
+	cols, rows, sized := s.workspaceSize()
 	// Where the new terminal shows up once the core reports it: the
 	// focused pane when it is empty, else the focused pane takes it.
 	if tab := s.Layout.ActiveTab(); tab != nil {
@@ -1059,6 +1070,7 @@ func (s *Store) NewAgent(name, cwd string) {
 	if cwd != "" {
 		params["cwd"] = cwd
 	}
+	addLaunchSize(params, cols, rows, sized)
 	c.CallFuncKind("terminal.run", params, func(result json.RawMessage, errText, kind string) {
 		if errText != "" || kind != "" {
 			s.launchFailed(errText, kind)
@@ -1101,10 +1113,16 @@ func (s *Store) launchFailed(errText, kind string) {
 
 // spawnShell starts a shell for a fresh tab pane in the focused folder.
 func (s *Store) spawnShell(paneID string) {
-	s.spawnShellAt(paneID, s.folderFor())
+	cols, rows, sized := s.workspaceSize()
+	s.spawnShellAtSize(paneID, s.folderFor(), cols, rows, sized)
 }
 
 func (s *Store) spawnShellAt(paneID, cwd string) {
+	cols, rows, sized := s.workspaceSize()
+	s.spawnShellAtSize(paneID, cwd, cols, rows, sized)
+}
+
+func (s *Store) spawnShellAtSize(paneID, cwd string, cols, rows int, sized bool) {
 	s.mu.Lock()
 	c := s.client
 	s.mu.Unlock()
@@ -1125,6 +1143,7 @@ func (s *Store) spawnShellAt(paneID, cwd string) {
 	if cwd != "" {
 		params["cwd"] = cwd
 	}
+	addLaunchSize(params, cols, rows, sized)
 	c.CallFuncKind("terminal.run", params, func(result json.RawMessage, errText, kind string) {
 		if errText != "" || kind != "" {
 			s.launchFailed(errText, kind)
@@ -1137,6 +1156,71 @@ func (s *Store) spawnShellAt(paneID, cwd string) {
 		})
 		s.Refresh()
 	})
+}
+
+// paneSize is the last cell box a pane was measured at, keyed through its
+// terminal's address. False when no layout has measured it yet.
+func (s *Store) paneSize(paneID string) (cols, rows int, ok bool) {
+	tab := s.Layout.ActiveTab()
+	if tab == nil {
+		return 0, 0, false
+	}
+	if paneID == "" {
+		paneID = tab.Focus
+	}
+	_, p := FindPane(tab, paneID)
+	if p == nil || p.Address == "" {
+		return 0, 0, false
+	}
+	sz, known := s.sizes[p.Address]
+	if !known || sz[0] <= 0 || sz[1] <= 0 {
+		return 0, 0, false
+	}
+	return sz[0], sz[1], true
+}
+
+// workspaceSize is the focused pane's measured box, else another pane's in
+// the active tab. False when nothing in the tab has been measured yet.
+func (s *Store) workspaceSize() (cols, rows int, ok bool) {
+	tab := s.Layout.ActiveTab()
+	if tab == nil {
+		return 0, 0, false
+	}
+	if c, r, known := s.paneSize(tab.Focus); known {
+		return c, r, true
+	}
+	for _, p := range AllPanes(tab) {
+		if p.Address == "" {
+			continue
+		}
+		sz, known := s.sizes[p.Address]
+		if known && sz[0] > 0 && sz[1] > 0 {
+			return sz[0], sz[1], true
+		}
+	}
+	return 0, 0, false
+}
+
+// addLaunchSize puts the pane's real cell box on a terminal.run request so
+// the program starts at the size it will be shown at, rather than the core's
+// headless 200x120 default.
+func addLaunchSize(params map[string]any, cols, rows int, ok bool) {
+	if !ok {
+		return
+	}
+	if cols < 1 {
+		cols = 1
+	}
+	if rows < 1 {
+		rows = 1
+	}
+	if cols > 0xFFFF {
+		cols = 0xFFFF
+	}
+	if rows > 0xFFFF {
+		rows = 0xFFFF
+	}
+	params["size"] = map[string]any{"cols": uint16(cols), "rows": uint16(rows)}
 }
 
 // inheritCwd is the focused terminal's folder, which new terminals start

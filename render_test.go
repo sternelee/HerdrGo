@@ -55,3 +55,23 @@ func TestGridMetricsFallbackScales(t *testing.T) {
 		t.Fatalf("scale 0 metrics = %v %v %v, want scale 1 fallback", w0, h0, f0)
 	}
 }
+
+// The grid tells the store the content box after subtracting the terminal
+// view's padding, so the first attach matches what the mounted view draws.
+func TestGridContentBoxSubtractsPadding(t *testing.T) {
+	w, h := gridContentBox(812, 428)
+	if w != 800 || h != 420 {
+		t.Fatalf("content box = %vx%v, want 800x420 (812-12, 428-8)", w, h)
+	}
+	cols := int(w / 7.8)
+	rows := int(h / 17)
+	if cols != 102 || rows != 24 {
+		t.Fatalf("cells = %dx%d, want 102x24", cols, rows)
+	}
+	// The outer box would have given a different grid, which is the bug.
+	ow, oh := float32(812), float32(428)
+	outerCols, outerRows := int(ow/7.8), int(oh/17)
+	if outerCols == cols || outerRows == rows {
+		t.Fatalf("outer box %dx%d should differ from content %dx%d", outerCols, outerRows, cols, rows)
+	}
+}
