@@ -88,6 +88,8 @@ type Store struct {
 	// prevWords remembers each agent's status word, for the notifications
 	// on a change to blocked or done.
 	prevWords map[string]string
+	// notify, when set, replaces the scope's ShowNotification (tests).
+	notify func(core.Notification)
 
 	// SavedTabs is a restored workspace waiting for the first terminal
 	// list (see persist.go).
@@ -382,16 +384,44 @@ func (s *Store) freeAddress(t *Tab) string {
 	return ""
 }
 
+// shownAddresses is every terminal address any tab's panes display.
+func (s *Store) shownAddresses() map[string]bool {
+	shown := map[string]bool{}
+	for _, t := range s.Layout.Tabs {
+		for _, p := range AllPanes(t) {
+			if p.Address != "" {
+				shown[p.Address] = true
+			}
+		}
+	}
+	return shown
+}
+
+// stopUnshown stops the addresses that were shown before a close and no
+// tab or pane shows any more (herdr-app's close_terminals).
+func (s *Store) stopUnshown(before map[string]bool) {
+	after := s.shownAddresses()
+	for addr := range before {
+		if !after[addr] {
+			s.Stop(addr)
+		}
+	}
+}
+
 // ClosePane closes a pane, folds its split and re-syncs.
 func (s *Store) ClosePane(paneID string) {
+	before := s.shownAddresses()
 	s.Layout.ClosePane(paneID)
 	s.syncPanes()
+	s.stopUnshown(before)
 }
 
 // CloseTab closes tab i, then re-syncs.
 func (s *Store) CloseTab(i int) {
+	before := s.shownAddresses()
 	s.Layout.CloseTab(i)
 	s.syncPanes()
+	s.stopUnshown(before)
 }
 
 // NewTab opens a new tab. With a real core it starts a shell in the
@@ -859,13 +889,24 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 	if s.prevWords == nil {
 		s.prevWords = map[string]string{}
 	}
-	s.Terminals.Set(terms)
+	// Notifications need the full snapshot: a terminal that just became
+	// finished still reports the done status the user should hear about.
+	s.notifyTransitions(terms, prevWords)
+	// Finished terminals are no longer live agents (herdr-app removes a
+	// finished terminal's pane); keep only the live ones in the store.
+	live := make([]Terminal, 0, len(terms))
+	for _, t := range terms {
+		if t.Live() {
+			live = append(live, t)
+		}
+	}
+	s.Terminals.Set(live)
 	if len(machines) > 0 {
 		s.Machines.Set(machines)
 	}
 	known := map[string]bool{}
 	var fresh []string
-	for _, t := range terms {
+	for _, t := range live {
 		known[t.Address] = true
 		if s.listsLoaded && !prevSet[t.Address] {
 			fresh = append(fresh, t.Address)
@@ -894,7 +935,6 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 		}
 	}
 	s.listsLoaded = true
-	s.notifyTransitions(terms, prevWords)
 	s.syncPanes()
 	s.observePanes()
 }
@@ -938,11 +978,16 @@ func (s *Store) notifyTransitions(terms []Terminal, prevWords map[string]string)
 			}
 		}
 		body += " · " + t.Workspace()
-		_ = s.cx.ShowNotification(core.Notification{
+		n := core.Notification{
 			ID:    "herdrgo:" + t.Address + ":" + seenKey(t),
 			Title: title,
 			Body:  body,
-		}, nil)
+		}
+		if s.notify != nil {
+			s.notify(n)
+		} else {
+			_ = s.cx.ShowNotification(n, nil)
+		}
 	}
 }
 

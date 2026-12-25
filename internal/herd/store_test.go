@@ -1,0 +1,237 @@
+package herd
+
+import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"sternelee/herdr-go/internal/hc"
+
+	"github.com/nsgo-dev/nsgo/core"
+)
+
+// storeFakeCore answers the store's JSON-RPC calls over a newline unix
+// socket and records the methods it was asked to run.
+type storeFakeCore struct {
+	ln   net.Listener
+	path string
+
+	mu      sync.Mutex
+	methods []string
+	params  []json.RawMessage
+}
+
+func newStoreFakeCore(t *testing.T) *storeFakeCore {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "hgs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "c.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		os.RemoveAll(dir)
+		t.Fatal(err)
+	}
+	fc := &storeFakeCore{ln: ln, path: sock}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go fc.serve(c)
+		}
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		os.RemoveAll(dir)
+	})
+	return fc
+}
+
+func (fc *storeFakeCore) serve(c net.Conn) {
+	defer c.Close()
+	r := bufio.NewReader(c)
+	w := bufio.NewWriter(c)
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var msg struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal(line, &msg) != nil {
+			continue
+		}
+		if msg.Method == "hello" || msg.Method == "events.subscribe" {
+			if len(msg.ID) > 0 && string(msg.ID) != "null" {
+				json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0", "id": msg.ID,
+					"result": map[string]any{"framed": false, "generation": 1},
+				})
+				w.Flush()
+			}
+			continue
+		}
+		fc.mu.Lock()
+		fc.methods = append(fc.methods, msg.Method)
+		fc.params = append(fc.params, msg.Params)
+		fc.mu.Unlock()
+		if len(msg.ID) > 0 && string(msg.ID) != "null" {
+			result := any(map[string]any{})
+			if msg.Method == "terminal.list" {
+				result = map[string]any{"terminals": []any{}, "machines": []any{}}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": result})
+			w.Flush()
+		}
+	}
+}
+
+// called reports the params of every call to method, optionally filtered to
+// one terminal address.
+func (fc *storeFakeCore) called(method, address string) []json.RawMessage {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	var out []json.RawMessage
+	for i, m := range fc.methods {
+		if m != method {
+			continue
+		}
+		if address != "" {
+			var p struct {
+				Terminal string `json:"terminal"`
+			}
+			if json.Unmarshal(fc.params[i], &p) != nil || p.Terminal != address {
+				continue
+			}
+		}
+		out = append(out, fc.params[i])
+	}
+	return out
+}
+
+func (fc *storeFakeCore) waitFor(t *testing.T, desc string, pred func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !pred() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// CloseTab stops the terminals no tab shows any more and leaves the ones
+// another tab still shows running.
+func TestCloseTabStopsUnshownTerminals(t *testing.T) {
+	fc := newStoreFakeCore(t)
+	t.Setenv("HERDR_NOTIFY", "off")
+	clk := core.NewManualClock(time.Now())
+	eng := newAFEngine(t, clk)
+	var st *Store
+	eng.do(func() { st = NewStore(eng.cx) })
+	c := hc.NewClient(hc.Handler{})
+	if err := c.Start(fc.path, ""); err != nil {
+		t.Fatalf("start client: %v", err)
+	}
+	eng.do(func() { st.client = c })
+	t.Cleanup(func() {
+		eng.do(func() { c.Stop() })
+	})
+
+	eng.do(func() {
+		st.Terminals.Set([]Terminal{
+			{Address: "t1", State: "live", Name: "t1"},
+			{Address: "t2", State: "live", Name: "t2"},
+		})
+		// Tab 0 shows t1 and t2; tab 1 still shows t2.
+		st.Layout.OpenAddress("t1")
+		st.Layout.Split("", false, "t2")
+		st.Layout.NewTab()
+		st.Layout.OpenAddress("t2")
+		st.CloseTab(0)
+	})
+
+	fc.waitFor(t, "kill of t1", func() bool { return len(fc.called("terminal.kill", "t1")) == 1 })
+	deadline := time.Now().Add(3 * time.Second)
+	for len(fc.called("terminal.rm", "t1")) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("t1 was never removed")
+		}
+		clk.Advance(500 * time.Millisecond)
+		eng.idle()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := fc.called("terminal.kill", "t2"); len(got) != 0 {
+		t.Fatalf("t2 is still shown in tab 1 but was killed: %s", got)
+	}
+	if got := fc.called("terminal.rm", "t2"); len(got) != 0 {
+		t.Fatalf("t2 is still shown in tab 1 but was removed: %s", got)
+	}
+}
+
+func newStoreTest(t *testing.T) (*Store, *afEngine, *core.ManualClock) {
+	t.Helper()
+	t.Setenv("HERDR_NOTIFY", "")
+	clk := core.NewManualClock(time.Now())
+	eng := newAFEngine(t, clk)
+	var st *Store
+	eng.do(func() { st = NewStore(eng.cx) })
+	return st, eng, clk
+}
+
+func liveTerm(address, word string) Terminal {
+	t := Terminal{Address: address, Name: address, State: "live"}
+	if word != "" {
+		t.Status = &hc.Status{State: word}
+	}
+	return t
+}
+
+// A finished terminal leaves the Terminals list and its pane is pruned, but
+// the working->done notification still fires.
+func TestFinishedTerminalPrunedButNotifies(t *testing.T) {
+	st, eng, _ := newStoreTest(t)
+	var got []core.Notification
+	eng.do(func() {
+		st.notify = func(n core.Notification) { got = append(got, n) }
+		st.Layout.ApplyPreset("columns", []string{"t2", "t1"})
+		st.applyTerminals([]Terminal{liveTerm("t1", "working"), liveTerm("t2", "working")}, nil)
+	})
+
+	done := Terminal{Address: "t1", Name: "t1", State: "finished", Status: &hc.Status{State: "done"}}
+	eng.do(func() {
+		st.applyTerminals([]Terminal{done, liveTerm("t2", "working")}, nil)
+	})
+
+	eng.do(func() {
+		terms := st.Terminals.Get()
+		if len(terms) != 1 || terms[0].Address != "t2" {
+			t.Fatalf("terminals %+v, want only t2", terms)
+		}
+		for _, tab := range st.Layout.Tabs {
+			for _, p := range AllPanes(tab) {
+				if p.Address == "t1" {
+					t.Fatalf("pane still shows finished t1")
+				}
+			}
+		}
+		if st.prevWords["t1"] != "done" {
+			t.Fatalf("prevWords[t1] = %q, want done", st.prevWords["t1"])
+		}
+	})
+	if len(got) != 1 || !strings.HasPrefix(got[0].ID, "herdrgo:t1:") {
+		t.Fatalf("notifications %+v, want one for t1", got)
+	}
+}

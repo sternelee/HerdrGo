@@ -517,6 +517,9 @@ func sections(cx *core.Scope, store *herd.Store) []ui.SidebarSection {
 	bySpace := map[string][]herd.Terminal{}
 	var order []string
 	for _, t := range terminals {
+		if !t.Live() {
+			continue
+		}
 		if filter != "" && !agentMatches(store, t, filter) {
 			continue
 		}
@@ -996,4 +999,4 @@ func composer(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) cor
 	})
 }
 
-func main() { nsgo.Run(Root) }
+func main() { nsgo.Run(Root, nsgo.WindowSize(1280, 860), nsgo.WindowMaximized()) }
