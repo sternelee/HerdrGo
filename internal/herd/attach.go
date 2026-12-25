@@ -228,15 +228,28 @@ func (s *Store) GridResized(address string, cols, rows int) {
 	s.sizes[address] = [2]int{cols, rows}
 }
 
-// GridInput sends a key to an attached program, as a terminal key named
-// the way NSGo names keys ("ctrl+l", "left", "a"…). The terminal encodes it
-// with the program's live modes.
+// GridInput sends a key to an attached program, named the way NSGo names
+// keys ("ctrl+l", "left", "a"…). Keys herdr has names for go over
+// terminal.keys so the core encodes them for the program's current modes;
+// the rest go as xterm bytes on the attach channel.
 func (s *Store) GridInput(address, key string) {
 	att := s.atts[address]
-	if att == nil || att.term == nil {
+	if att == nil {
 		return
 	}
-	att.term.SendKey(key)
+	att.mu.Lock()
+	ch, stream := att.channel, att.stream
+	att.mu.Unlock()
+	if ch == 0 || stream == nil {
+		return
+	}
+	send := mapKeyName(key)
+	if len(send.keys) > 0 {
+		stream.Keys(address, send.keys)
+	}
+	if len(send.bytes) > 0 {
+		stream.Write(ch, send.bytes)
+	}
 }
 
 // GridTextInput sends typed text to an attached program as the UTF-8
