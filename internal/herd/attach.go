@@ -1,34 +1,32 @@
 package herd
 
 // Attaching terminals' live screens: each grid pane has a framed
-// connection whose channel data feeds a terminal emulator in
-// internal/term. Attaches are keyed by terminal address so split panes
-// each live independently.
+// connection whose channel data feeds an NSGo terminal emulator. Attaches
+// are keyed by terminal address so split panes each live independently.
 
 import (
-	"strings"
 	"sync"
 	"time"
 
 	"sternelee/herdr-go/internal/hc"
-	"sternelee/herdr-go/internal/term"
+
+	"github.com/nsgo-dev/nsgo/base/terminal"
 )
 
 // attachState is one live attach: the framed connection, its channel and
-// the screen the bytes paint into. The screen and parser are only touched
-// on the engine goroutine; the reader goroutine hands bytes over.
+// the terminal emulator its bytes feed. The terminal's own API is safe from
+// any goroutine; the engine goroutine updates activity, throttling and the
+// grid revision.
 type attachState struct {
 	address string
 
-	mu        sync.Mutex
-	stream    *hc.Stream
-	channel   uint32
-	buf       []byte
-	scheduled bool
-	closed    bool
+	mu      sync.Mutex
+	stream  *hc.Stream
+	channel uint32
+	closed  bool
 
-	screen *term.Screen
-	parser *term.Parser
+	term *terminal.Terminal
+	conn *attachConn
 
 	// Throttle: repaints go out at most every gridFrame.
 	lastBump   time.Time
@@ -128,13 +126,13 @@ func (s *Store) Attach(address string) {
 // Detach closes an address's attach.
 func (s *Store) Detach(address string) { s.detachNow(address) }
 
-// GridScreen returns an attached terminal's screen, or nil.
-func (s *Store) GridScreen(address string) *term.Screen {
+// GridTerminal returns an attached terminal's emulator, or nil.
+func (s *Store) GridTerminal(address string) *terminal.Terminal {
 	att := s.atts[address]
 	if att == nil {
 		return nil
 	}
-	return att.screen
+	return att.term
 }
 
 // GridStatus names an attach: "attached", "attaching" or "reconnecting".
@@ -156,11 +154,26 @@ func (s *Store) GridStatus(address string) string {
 
 // GridTitle is the terminal's own title (OSC 0/2), when it set one.
 func (s *Store) GridTitle(address string) string {
-	att := s.atts[address]
-	if att == nil || att.screen == nil {
-		return ""
+	if t := s.GridTerminal(address); t != nil {
+		return t.Title()
 	}
-	return att.screen.Title
+	return ""
+}
+
+// GridDir is the working directory the shell reported (OSC 7).
+func (s *Store) GridDir(address string) string {
+	if t := s.GridTerminal(address); t != nil {
+		return t.Dir()
+	}
+	return ""
+}
+
+// GridModes is a snapshot of the terminal's active protocol and screen modes.
+func (s *Store) GridModes(address string) terminal.Modes {
+	if t := s.GridTerminal(address); t != nil {
+		return t.Modes()
+	}
+	return terminal.Modes{}
 }
 
 // GridSize tells an attach the box it is drawn in, in points and the
@@ -192,36 +205,38 @@ func (s *Store) GridSize(address string, width, height, cellW, cellH float32) {
 		return
 	}
 	s.sizes[address] = [2]int{cols, rows}
-	if att.screen.Cols == cols && att.screen.Rows == rows {
+	if att.term == nil {
 		return
 	}
-	att.screen.Resize(cols, rows)
-	att.mu.Lock()
-	stream, ch := att.stream, att.channel
-	att.mu.Unlock()
-	if ch != 0 && stream != nil {
-		stream.Resize(ch, uint16(cols), uint16(rows))
+	if c, r := att.term.Size(); c == cols && r == rows {
+		return
 	}
+	att.term.Resize(cols, rows)
 	s.bumpGrid(att)
 }
 
-// GridInput sends a key to an attached program, as the bytes a terminal
-// sends.
-func (s *Store) GridInput(address, key string, mods term.Mods) {
+// GridResized records the grid size the mounted terminal view reported.
+// The view has already resized the emulator and told the core, so this
+// only keeps the store's remembered box current.
+func (s *Store) GridResized(address string, cols, rows int) {
+	if cols <= 0 || rows <= 0 {
+		return
+	}
+	if s.sizes == nil {
+		s.sizes = map[string][2]int{}
+	}
+	s.sizes[address] = [2]int{cols, rows}
+}
+
+// GridInput sends a key to an attached program, as a terminal key named
+// the way NSGo names keys ("ctrl+l", "left", "a"…). The terminal encodes it
+// with the program's live modes.
+func (s *Store) GridInput(address, key string) {
 	att := s.atts[address]
-	if att == nil {
+	if att == nil || att.term == nil {
 		return
 	}
-	att.mu.Lock()
-	ch, stream := att.channel, att.stream
-	att.mu.Unlock()
-	if ch == 0 || stream == nil {
-		return
-	}
-	app := att.screen != nil && att.screen.AppCursor
-	if b := term.KeyBytes(key, mods, app); len(b) > 0 {
-		stream.Write(ch, b)
-	}
+	att.term.SendKey(key)
 }
 
 // GridTextInput sends typed text to an attached program as the UTF-8
@@ -230,7 +245,11 @@ func (s *Store) GridTextInput(address, text string) {
 	if text == "" {
 		return
 	}
-	s.GridWrite(address, []byte(text))
+	att := s.atts[address]
+	if att == nil || att.term == nil {
+		return
+	}
+	att.term.Send([]byte(text))
 }
 
 // GridWrite sends raw bytes to an attached program: mouse and focus
@@ -250,43 +269,23 @@ func (s *Store) GridWrite(address string, data []byte) {
 
 // GridPaste sends text to an attached program, bracketed when it asked.
 func (s *Store) GridPaste(address, text string) {
+	if text == "" {
+		return
+	}
 	att := s.atts[address]
-	if att == nil || text == "" {
+	if att == nil || att.term == nil {
 		return
 	}
-	att.mu.Lock()
-	ch, stream := att.channel, att.stream
-	att.mu.Unlock()
-	if ch == 0 || stream == nil {
-		return
-	}
-	data := []byte(text)
-	if att.screen != nil && att.screen.BracketedPaste {
-		data = append([]byte("\x1b[200~"), data...)
-		data = append(data, []byte("\x1b[201~")...)
-	}
-	stream.Write(ch, data)
+	att.term.Paste(text)
 }
 
-// GridText is an attached terminal's visible screen as plain text.
+// GridText is an attached terminal's screen and scrollback as plain text,
+// with soft-wrapped lines joined.
 func (s *Store) GridText(address string) string {
-	att := s.atts[address]
-	if att == nil || att.screen == nil {
-		return ""
+	if t := s.GridTerminal(address); t != nil {
+		return t.Text()
 	}
-	screen := att.screen
-	var b strings.Builder
-	for y := 0; y < screen.Rows; y++ {
-		row := screen.Row(y)
-		for _, c := range row {
-			if c.Width == 0 {
-				continue
-			}
-			b.WriteString(c.Text())
-		}
-		b.WriteByte('\n')
-	}
-	return strings.TrimRight(b.String(), " \n") + "\n"
+	return ""
 }
 
 func (s *Store) bumpGrid(att *attachState) {
@@ -345,9 +344,16 @@ func (s *Store) detachNow(address string) {
 	att.closed = true
 	stream := att.stream
 	att.mu.Unlock()
+	if att.conn != nil {
+		att.conn.clearChannel()
+	}
 	if stream != nil {
 		stream.Close()
 	}
+	if att.term != nil {
+		_ = att.term.Close()
+	}
+	s.GridTermRev.Update(func(n int) int { return n + 1 })
 }
 
 // startAttach dials a framed connection and attaches the terminal. Runs
@@ -365,69 +371,83 @@ func (s *Store) startAttach(address string) {
 		// No box yet: GridSize will start the attach once it has one.
 		return
 	}
-	screen := term.NewScreen(cols, rows)
-	att := &attachState{
-		address: address,
-		screen:  screen,
-		parser:  term.NewParser(screen),
+	att := &attachState{address: address, conn: newAttachConn()}
+	term, err := terminal.New(terminal.Options{
+		Conn: att.conn,
+		OnOutput: func([]byte) {
+			s.post(func() {
+				if s.atts[address] != att {
+					return
+				}
+				s.noteActivity(att)
+				s.bumpGrid(att)
+			})
+		},
+	})
+	if err != nil {
+		return
 	}
+	att.term = term
 	s.atts[address] = att
+	s.GridTermRev.Update(func(n int) int { return n + 1 })
 	s.bumpGrid(att)
+	term.Resize(cols, rows)
 
 	s.mu.Lock()
 	demo := s.demo
 	s.mu.Unlock()
 	if demo {
-		demoScreenFor(screen, address)
+		att.conn.push(demoOutput(address))
 		s.paint(att)
 		return
 	}
 	sock, exe := hc.SocketPath(), hc.FindHc()
 	if sock == "" && exe == "" {
-		demoScreen(screen)
+		att.conn.push(demoOutput(""))
 		s.paint(att)
 		return
 	}
 	var stream *hc.Stream
-	var err error
 	stream, err = hc.DialStream(sock, exe, hc.StreamHandler{
+		ManualCredit: true,
 		OnFramed: func() {
 			c, r := s.attachedSize(att)
 			stream.Attach(2, address, c, r)
 		},
 		OnChannel: func(channel uint32, t hc.Terminal) {
-			s.post(func() {
-				if s.atts[address] != att {
-					return
-				}
-				att.mu.Lock()
-				att.channel = channel
-				att.closed = false
-				att.mu.Unlock()
-				stream.Focus(channel, true)
-				c, r := s.attachedSize(att)
-				stream.Resize(channel, uint16(c), uint16(r))
-				// Adopt the core's size as the pane's until layout says
-				// otherwise.
-				if t.Cols > 0 && t.Rows > 0 {
-					att.screen.Resize(t.Cols, t.Rows)
-				}
-				s.bumpGrid(att)
-			})
-		},
-		OnData: func(_ uint32, data []byte) {
 			att.mu.Lock()
 			if att.closed {
 				att.mu.Unlock()
 				return
 			}
-			att.buf = append(att.buf, data...)
-			schedule := !att.scheduled
-			att.scheduled = true
+			att.channel = channel
+			att.closed = false
 			att.mu.Unlock()
-			if schedule {
-				s.post(func() { s.drainAttach(att) })
-			}
+			att.conn.setChannel(channel)
+			s.post(func() {
+				if s.atts[address] != att {
+					return
+				}
+				att.mu.Lock()
+				stream, ch, closed := att.stream, att.channel, att.closed
+				att.mu.Unlock()
+				if closed || ch == 0 || stream == nil {
+					return
+				}
+				stream.Focus(ch, true)
+				c, r := s.attachedSize(att)
+				stream.Resize(ch, uint16(c), uint16(r))
+				// Adopt the core's size as the pane's until layout says
+				// otherwise.
+				if t.Cols > 0 && t.Rows > 0 && att.term != nil {
+					att.term.Resize(t.Cols, t.Rows)
+				}
+				s.bumpGrid(att)
+			})
+		},
+		OnData: func(_ uint32, data []byte) {
+			// The payload aliases the stream's read buffer; push copies it.
+			att.conn.push(data)
 		},
 		OnSize: func(cols, rows uint16, leads bool) {
 			if cols == 0 || rows == 0 {
@@ -437,9 +457,19 @@ func (s *Store) startAttach(address string) {
 				if s.atts[address] != att {
 					return
 				}
-				att.screen.Resize(int(cols), int(rows))
-				if leads && att.stream != nil && att.channel != 0 {
-					att.stream.Resize(att.channel, cols, rows)
+				att.mu.Lock()
+				stream, ch := att.stream, att.channel
+				att.mu.Unlock()
+				if att.conn != nil {
+					att.conn.expectCoreSize(int(cols), int(rows))
+				}
+				if att.term != nil {
+					att.term.Resize(int(cols), int(rows))
+				}
+				// A size this viewer leads is replied back; someone else's
+				// stands as the screen's size.
+				if leads && stream != nil && ch != 0 {
+					stream.Resize(ch, cols, rows)
 				}
 				s.bumpGrid(att)
 			})
@@ -449,20 +479,23 @@ func (s *Store) startAttach(address string) {
 		},
 	})
 	if err != nil {
-		demoScreen(screen)
+		att.conn.push(demoOutput(""))
 		s.paint(att)
 		return
 	}
 	att.mu.Lock()
 	att.stream = stream
 	att.mu.Unlock()
+	att.conn.setStream(stream)
 	stream.Hello()
 }
 
-// attachedSize is the screen's size at attach time.
+// attachedSize is the terminal's size at attach time.
 func (s *Store) attachedSize(att *attachState) (int, int) {
-	if att != nil && att.screen != nil {
-		return att.screen.Cols, att.screen.Rows
+	if att != nil && att.term != nil {
+		if c, r := att.term.Size(); c > 0 && r > 0 {
+			return c, r
+		}
 	}
 	return 100, 30
 }
@@ -478,6 +511,9 @@ func (s *Store) attachLost(att *attachState) {
 	att.closed = true
 	att.channel = 0
 	att.mu.Unlock()
+	if att.conn != nil {
+		att.conn.clearChannel()
+	}
 	s.GridRev.Update(func(n int) int { return n + 1 })
 	address := att.address
 	s.cx.AfterFunc(800*time.Millisecond, func() {
@@ -497,31 +533,22 @@ func (s *Store) attachLost(att *attachState) {
 			if !wanted {
 				return
 			}
+			// The reconnect starts at the size the dead attach was showing,
+			// since the pane's OnLayout need not run again.
+			sz, ok := s.sizes[address]
+			if !ok && att.term != nil {
+				c, r := att.term.Size()
+				if c > 0 && r > 0 {
+					sz, ok = [2]int{c, r}, true
+				}
+			}
 			s.detachNow(address)
+			if ok {
+				s.sizes[address] = sz
+			}
 			s.startAttach(address)
 		})
 	})
-}
-
-// drainAttach feeds buffered bytes into the screen on the engine goroutine
-// and posts any replies the program is owed.
-func (s *Store) drainAttach(att *attachState) {
-	att.mu.Lock()
-	att.scheduled = false
-	buf := att.buf
-	att.buf = nil
-	stream, ch := att.stream, att.channel
-	closed := att.closed
-	att.mu.Unlock()
-	if closed || len(buf) == 0 {
-		return
-	}
-	att.parser.Feed(buf)
-	if reply := att.screen.TakeReplies(); len(reply) > 0 && stream != nil && ch != 0 {
-		stream.Write(ch, reply)
-	}
-	s.noteActivity(att)
-	s.bumpGrid(att)
 }
 
 // noteActivity marks a program printing and schedules the moment it goes
@@ -591,25 +618,15 @@ func (s *Store) Printing(address string) bool {
 	return att.printing
 }
 
-// demoScreenFor paints a plausible shell onto a demo terminal, one per
-// address so split panes differ.
-func demoScreenFor(screen *term.Screen, address string) {
-	p := term.NewParser(screen)
+// demoOutput is a plausible shell for a demo terminal, fed through the
+// same Terminal and Conn path as the core's bytes.
+func demoOutput(address string) []byte {
 	title := "herdr — demo"
 	if address != "" {
 		title = "herdr — " + address
 	}
-	p.Feed([]byte("\x1b]0;" + title + "\x07"))
-	p.Feed([]byte("\x1b[32m➜\x1b[0m  \x1b[36mherdr\x1b[0m git:(\x1b[31mmain\x1b[0m) ✗ ls\r\n"))
-	p.Feed([]byte("README.md   app.go   dist   go.mod   internal   nsgo.yaml\r\n"))
-	p.Feed([]byte("\x1b[32m➜\x1b[0m  \x1b[36mherdr\x1b[0m git:(\x1b[31mmain\x1b[0m) ✗ \x1b[7m \x1b[0m"))
-}
-
-// demoScreen paints a plausible shell onto a demo terminal.
-func demoScreen(screen *term.Screen) {
-	p := term.NewParser(screen)
-	p.Feed([]byte("\x1b]0;herdr — demo\x07"))
-	p.Feed([]byte("\x1b[32m➜\x1b[0m  \x1b[36mherdr\x1b[0m git:(\x1b[31mmain\x1b[0m) ✗ ls\r\n"))
-	p.Feed([]byte("README.md   app.go   dist   go.mod   internal   nsgo.yaml\r\n"))
-	p.Feed([]byte("\x1b[32m➜\x1b[0m  \x1b[36mherdr\x1b[0m git:(\x1b[31mmain\x1b[0m) ✗ \x1b[7m \x1b[0m"))
+	return []byte("\x1b]0;" + title + "\x07" +
+		"\x1b[32m➜\x1b[0m  \x1b[36mherdr\x1b[0m git:(\x1b[31mmain\x1b[0m) ✗ ls\r\n" +
+		"README.md   app.go   dist   go.mod   internal   nsgo.yaml\r\n" +
+		"\x1b[32m➜\x1b[0m  \x1b[36mherdr\x1b[0m git:(\x1b[31mmain\x1b[0m) ✗ \x1b[7m \x1b[0m")
 }

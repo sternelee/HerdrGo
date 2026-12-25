@@ -11,11 +11,11 @@ func TestGridKeyboardWiring(t *testing.T) {
 	app := startDemo(t)
 	app.Press("id:agent-t2")
 	app.Settle()
-	if !app.Exists("id:grid-input") {
-		t.Fatal("the hidden terminal input is missing")
+	if !app.Exists("id:grid") {
+		t.Fatal("the terminal view is missing")
 	}
-	// Typing goes to the hidden field; special keys go through the
-	// FocusWithin bindings. Neither should be swallowed.
+	// Typing goes to the terminal view's input sink; special keys go
+	// through its own FocusWithin bindings. Neither should be swallowed.
 	app.Key("a")
 	app.Key("enter")
 	app.Key("up")

@@ -141,7 +141,7 @@ func runPaletteItem(store *herd.Store, theme *core.Signal[string], settingsOpen,
 	case id == "cmd:clear":
 		if tab := store.Layout.ActiveTab(); tab != nil {
 			if _, p := herd.FindPane(tab, tab.Focus); p != nil && p.Address != "" && !p.Chat {
-				store.GridInput(p.Address, "l", termModsCtrl)
+				store.GridInput(p.Address, "ctrl+l")
 			}
 		}
 	case id == "cmd:select-all":
@@ -150,8 +150,8 @@ func runPaletteItem(store *herd.Store, theme *core.Signal[string], settingsOpen,
 		}
 	case id == "cmd:copy":
 		if addr := focusedGridAddress(store); addr != "" {
-			if txt := selectionTextIn(store, addr); txt != "" {
-				copyTextToClipboard(store.Scope(), txt)
+			if ref := gridRefs[addr]; ref != nil && ref.Selected() {
+				ref.Copy()
 			} else {
 				copyTextToClipboard(store.Scope(), store.GridText(addr))
 			}

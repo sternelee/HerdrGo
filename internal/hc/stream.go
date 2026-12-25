@@ -44,6 +44,9 @@ type StreamHandler struct {
 	OnSize func(cols, rows uint16, leads bool)
 	// The stream closed.
 	OnClose func(why string)
+	// ManualCredit leaves crediting to the handler, which credits what it
+	// consumed rather than what arrived (see TermConn).
+	ManualCredit bool
 }
 
 // Stream is one framed connection. Reads run on the reader goroutine;
@@ -211,7 +214,9 @@ func (s *Stream) frame(ch uint32, kind byte, payload []byte) {
 		if s.h.OnData != nil {
 			s.h.OnData(ch, payload)
 		}
-		s.maybeCredit(ch)
+		if !s.h.ManualCredit {
+			s.maybeCredit(ch)
+		}
 	case KindSizeControl:
 		if len(payload) >= 5 {
 			cols := binary.LittleEndian.Uint16(payload[0:2])

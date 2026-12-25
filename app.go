@@ -8,9 +8,9 @@ import (
 	"strings"
 
 	"sternelee/herdr-go/internal/herd"
-	"sternelee/herdr-go/internal/term"
 
 	"github.com/nsgo-dev/nsgo"
+	baseterm "github.com/nsgo-dev/nsgo/base/terminal"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
@@ -49,7 +49,7 @@ func adjustLook(sig *core.Signal[float32], delta float32) {
 func Root(cx *core.Scope) core.Node {
 	// One app per process in production; tests start several in a row, so
 	// the per-pane state maps start fresh with each root.
-	gridStates = map[string]*gridState{}
+	gridRefs = map[string]*baseterm.Ref{}
 	splitStates = map[string]*splitState{}
 	paneWidths = map[string]*core.Signal[float32]{}
 	registerFonts(cx)
@@ -335,7 +335,7 @@ func shortcutTable(store *herd.Store, theme *core.Signal[string], paletteOpen, s
 		"clear": func() {
 			if tab := store.Layout.ActiveTab(); tab != nil {
 				if _, p := herd.FindPane(tab, tab.Focus); p != nil && p.Address != "" && !p.Chat {
-					store.GridInput(p.Address, "l", termModsCtrl)
+					store.GridInput(p.Address, "ctrl+l")
 				}
 			}
 		},
@@ -360,9 +360,6 @@ func shortcutTable(store *herd.Store, theme *core.Signal[string], paletteOpen, s
 		"tab9":       func() { store.SetActiveTab(8) },
 	}
 }
-
-// termModsCtrl is the Control modifier for terminal keys.
-var termModsCtrl = term.Mods{Ctrl: true}
 
 // The canonical shortcut per action: "mod" on Apple, Control+Shift on
 // the others. Both forms are accepted in the palette's labels.

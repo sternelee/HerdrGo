@@ -49,6 +49,10 @@ type Store struct {
 	Age *core.Signal[int]
 	// GridRev bumps whenever any grid paints.
 	GridRev *core.Signal[int]
+	// GridTermRev bumps whenever an attach's terminal is created or dropped,
+	// so a mounted view rebinds to the new terminal without rebuilding on
+	// every paint.
+	GridTermRev *core.Signal[int]
 	// Layout is the tabs and split panes.
 	Layout *Layout
 	// Filter is the sidebar's agent search text.
@@ -95,20 +99,21 @@ type Store struct {
 // NewStore builds the signals under cx.
 func NewStore(cx *core.Scope) *Store {
 	store := &Store{
-		cx:        cx,
-		Conn:      core.NewSignal(cx, ConnOff),
-		Machines:  core.NewSignalFunc(cx, []Machine{}, sliceEqual[Machine]),
-		Terminals: core.NewSignalFunc(cx, []Terminal{}, sliceEqual[Terminal]),
-		Selected:  core.NewSignal(cx, ""),
-		Blocks:    core.NewSignalFunc(cx, []Block{}, sliceEqual[Block]),
-		Age:       core.NewSignal(cx, 0),
-		GridRev:   core.NewSignal(cx, 0),
-		Filter:    core.NewSignal(cx, ""),
-		Peek:      core.NewSignal(cx, ""),
-		SeenRev:   core.NewSignal(cx, 0),
-		seen:      map[string]string{},
-		atts:      map[string]*attachState{},
-		sizes:     map[string][2]int{},
+		cx:          cx,
+		Conn:        core.NewSignal(cx, ConnOff),
+		Machines:    core.NewSignalFunc(cx, []Machine{}, sliceEqual[Machine]),
+		Terminals:   core.NewSignalFunc(cx, []Terminal{}, sliceEqual[Terminal]),
+		Selected:    core.NewSignal(cx, ""),
+		Blocks:      core.NewSignalFunc(cx, []Block{}, sliceEqual[Block]),
+		Age:         core.NewSignal(cx, 0),
+		GridRev:     core.NewSignal(cx, 0),
+		GridTermRev: core.NewSignal(cx, 0),
+		Filter:      core.NewSignal(cx, ""),
+		Peek:        core.NewSignal(cx, ""),
+		SeenRev:     core.NewSignal(cx, 0),
+		seen:        map[string]string{},
+		atts:        map[string]*attachState{},
+		sizes:       map[string][2]int{},
 	}
 	store.Layout = NewLayout(cx)
 	return store
@@ -797,6 +802,10 @@ func (s *Store) inheritCwd() string {
 		if _, p := FindPane(tab, tab.Focus); p != nil && p.Address != "" {
 			addr = p.Address
 		}
+	}
+	// The live terminal's OSC 7 directory is fresher than the list's.
+	if d := s.GridDir(addr); d != "" {
+		return d
 	}
 	for _, t := range s.Terminals.Get() {
 		if t.Address != addr {

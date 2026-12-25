@@ -289,17 +289,12 @@ func TestSelectAllInGrid(t *testing.T) {
 	app.Settle()
 	app.Press("text:Select all in terminal")
 	app.Settle()
-	st, ok := gridStates["t2"]
-	if !ok {
-		t.Fatal("no grid state for t2")
+	ref, ok := gridRefs["t2"]
+	if !ok || ref == nil {
+		t.Fatal("no terminal view ref for t2")
 	}
-	s := st.selStart.Get()
-	e := st.selEnd.Get()
-	if !s.Set || !e.Set || s.X != 0 {
-		t.Fatalf("selection %+v..%+v", s, e)
-	}
-	if e.Y <= 0 {
-		t.Fatalf("selection end row %d should cover rows", e.Y)
+	if !ref.Selected() {
+		t.Fatal("select all left no selection on the terminal view")
 	}
 }
 
