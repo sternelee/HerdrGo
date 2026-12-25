@@ -663,9 +663,9 @@ func TestAttachHappyPath(t *testing.T) {
 	}
 	h.waitStore("attached", func() bool { return h.store.GridStatus("t7") == "attached" })
 
-	h.fc.wait(t, "focus and resize frames", func() bool {
+	h.fc.wait(t, "focus frame", func() bool {
 		frames := h.fc.framesFor(req.Conn)
-		return len(focusVals(frames)) >= 1 && len(resizeDims(frames)) >= 1
+		return len(focusVals(frames)) >= 1
 	})
 	h.waitStore("screen adopts reply size", func() bool {
 		term := h.store.GridTerminal("t7")
@@ -676,18 +676,24 @@ func TestAttachHappyPath(t *testing.T) {
 		return c == 100 && r == 30
 	})
 
+	// The attach request already carried 80x24, so Open sends no duplicate
+	// Resize for it; adopting the reply's 100x30 terminal size settles into
+	// a Resize(100x30).
+	h.fc.wait(t, "resize after adopting reply size", func() bool {
+		rs := resizeDims(h.fc.framesFor(req.Conn))
+		return len(rs) >= 1 && rs[0] == [2]uint16{100, 30}
+	})
 	frames := h.fc.framesFor(req.Conn)
 	focus := focusVals(frames)
 	resizes := resizeDims(frames)
 	if len(focus) < 1 || !focus[0] {
 		t.Fatalf("focus frames %v, want first gained", focus)
 	}
-	if len(resizes) < 1 || resizes[0] != [2]uint16{80, 24} {
-		t.Fatalf("resize frames %v, want first 80x24", resizes)
+	for _, rs := range resizes {
+		if rs == [2]uint16{80, 24} {
+			t.Fatalf("resize frames %v repeated the attach size", resizes)
+		}
 	}
-	// The initial view size is what the core is told; adopting the reply's
-	// terminal size may add a later Resize frame (100x30) through the
-	// terminal's own resize callback.
 	if h.fc.framesFor(req.Conn)[0].Kind == hc.KindResize {
 		t.Fatal("resize frame came before the attach request")
 	}
@@ -1155,16 +1161,15 @@ func TestGridSizeBeforeAndAfterChannel(t *testing.T) {
 		h := newAFHarness(t)
 		h.show("t7")
 		conn, _ := h.attachLive("t7", 80, 24, 80, 24, 1)
-		h.fc.wait(t, "initial focus and resize", func() bool {
+		h.fc.wait(t, "initial focus without a duplicate resize", func() bool {
 			frames := h.fc.framesFor(conn)
-			rs := resizeDims(frames)
-			return len(focusVals(frames)) == 1 && len(rs) == 1 && rs[0] == [2]uint16{80, 24}
+			return len(focusVals(frames)) == 1 && len(resizeDims(frames)) == 0
 		})
 
 		h.gridSize("t7", 100, 30)
 		h.fc.wait(t, "exactly one Resize(100,30)", func() bool {
 			rs := resizeDims(h.fc.framesFor(conn))
-			return len(rs) == 2 && rs[1] == [2]uint16{100, 30}
+			return len(rs) == 1 && rs[0] == [2]uint16{100, 30}
 		})
 		if got := h.dims("t7"); got != [2]int{100, 30} {
 			t.Fatalf("screen dims %v, want [100 30]", got)
@@ -1172,9 +1177,9 @@ func TestGridSizeBeforeAndAfterChannel(t *testing.T) {
 
 		// A repeat at the same size sends nothing.
 		h.gridSize("t7", 100, 30)
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(120 * time.Millisecond)
 		h.idle()
-		if rs := resizeDims(h.fc.framesFor(conn)); len(rs) != 2 {
+		if rs := resizeDims(h.fc.framesFor(conn)); len(rs) != 1 {
 			t.Fatalf("repeat GridSize wrote resize frames: %v", rs)
 		}
 	})
@@ -1185,10 +1190,10 @@ func TestSizeControl(t *testing.T) {
 		h := newAFHarness(t)
 		h.show("t7")
 		conn, _ := h.attachLive("t7", 80, 24, 80, 24, 1)
-		h.fc.wait(t, "initial resize", func() bool {
-			rs := resizeDims(h.fc.framesFor(conn))
-			return len(rs) == 1 && rs[0] == [2]uint16{80, 24}
+		h.fc.wait(t, "initial focus", func() bool {
+			return len(focusVals(h.fc.framesFor(conn))) == 1
 		})
+		base := len(resizeDims(h.fc.framesFor(conn)))
 
 		// Zero cols or rows is ignored.
 		_ = h.fc.sendSizeControl(conn, 1, 0, 24, true)
@@ -1200,7 +1205,7 @@ func TestSizeControl(t *testing.T) {
 		if got := h.dims("t7"); got != [2]int{80, 24} {
 			t.Fatalf("zero SizeControl changed dims: %v", got)
 		}
-		if rs := resizeDims(h.fc.framesFor(conn)); len(rs) != 1 {
+		if rs := resizeDims(h.fc.framesFor(conn)); len(rs) != base {
 			t.Fatalf("zero SizeControl wrote frames: %v", rs)
 		}
 
@@ -1210,7 +1215,7 @@ func TestSizeControl(t *testing.T) {
 		h.syncScreen(conn, 1, "t7", "NOLEAD-OK")
 		time.Sleep(40 * time.Millisecond)
 		h.idle()
-		if rs := resizeDims(h.fc.framesFor(conn)); len(rs) != 1 {
+		if rs := resizeDims(h.fc.framesFor(conn)); len(rs) != base {
 			t.Fatalf("leads=false echoed Resize: %v", rs)
 		}
 
@@ -1220,11 +1225,11 @@ func TestSizeControl(t *testing.T) {
 		h.syncScreen(conn, 1, "t7", "LEAD-OK")
 		h.fc.wait(t, "one Resize(60,20)", func() bool {
 			rs := resizeDims(h.fc.framesFor(conn))
-			return len(rs) == 2 && rs[1] == [2]uint16{60, 20}
+			return len(rs) == base+1 && rs[base] == [2]uint16{60, 20}
 		})
 		time.Sleep(40 * time.Millisecond)
 		h.idle()
-		if rs := resizeDims(h.fc.framesFor(conn)); len(rs) != 2 {
+		if rs := resizeDims(h.fc.framesFor(conn)); len(rs) != base+1 {
 			t.Fatalf("leads=true wrote extra Resize: %v", rs)
 		}
 		if got := h.dims("t7"); got != [2]int{60, 20} {
@@ -1254,8 +1259,8 @@ func TestSizeControl(t *testing.T) {
 		h := newAFHarness(t)
 		h.show("t7")
 		conn, _ := h.attachLive("t7", 80, 24, 80, 24, 1)
-		h.fc.wait(t, "initial resize", func() bool {
-			return len(resizeDims(h.fc.framesFor(conn))) == 1
+		h.fc.wait(t, "initial focus", func() bool {
+			return len(focusVals(h.fc.framesFor(conn))) == 1
 		})
 		before := len(resizeDims(h.fc.framesFor(conn)))
 		h.do(func() { h.store.Detach("t7") })
@@ -1314,20 +1319,21 @@ func TestGridSizeClamping(t *testing.T) {
 		h := newAFHarness(t)
 		h.show("t7")
 		conn, _ := h.attachLive("t7", 80, 24, 80, 24, 1)
-		h.fc.wait(t, "initial resize", func() bool {
-			return len(resizeDims(h.fc.framesFor(conn))) == 1
+		h.fc.wait(t, "initial focus", func() bool {
+			return len(focusVals(h.fc.framesFor(conn))) == 1
 		})
+		base := len(resizeDims(h.fc.framesFor(conn)))
 		h.do(func() {
 			h.store.GridSize("t7", 0, 100, 10, 10)
 			h.store.GridSize("t7", -10, 50, 10, 10)
 			h.store.GridSize("t7", 100, 100, 0, 10)
 		})
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(120 * time.Millisecond)
 		h.idle()
 		if got := h.dims("t7"); got != [2]int{80, 24} {
 			t.Fatalf("non-positive box changed dims: %v", got)
 		}
-		if rs := resizeDims(h.fc.framesFor(conn)); len(rs) != 1 {
+		if rs := resizeDims(h.fc.framesFor(conn)); len(rs) != base {
 			t.Fatalf("non-positive box wrote Resize: %v", rs)
 		}
 	})
@@ -1337,8 +1343,8 @@ func TestGridSizeHammerWithSizeControlAndData(t *testing.T) {
 	h := newAFHarness(t)
 	h.show("t7")
 	conn, _ := h.attachLive("t7", 80, 24, 80, 24, 1)
-	h.fc.wait(t, "initial resize", func() bool {
-		return len(resizeDims(h.fc.framesFor(conn))) == 1
+	h.fc.wait(t, "initial focus", func() bool {
+		return len(focusVals(h.fc.framesFor(conn))) == 1
 	})
 
 	const pushes = 120

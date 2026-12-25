@@ -142,6 +142,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 					Label:        "Terminal input",
 					TestID:       "grid",
 					Ref:          ref,
+					OnFocus:      func() { store.GridClaim(address) },
 					OnSizeChange: func(cols, rows int) { store.GridResized(address, cols, rows) },
 					Style:        core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)},
 				}

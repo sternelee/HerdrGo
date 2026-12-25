@@ -228,6 +228,19 @@ func (s *Store) GridResized(address string, cols, rows int) {
 	s.sizes[address] = [2]int{cols, rows}
 }
 
+// GridClaim forces the attached core to receive the current size again,
+// e.g. when the view regains focus or mounts anew. Runs the claim on the
+// engine goroutine; an address with no attach is ignored.
+func (s *Store) GridClaim(address string) {
+	s.post(func() {
+		att := s.atts[address]
+		if att == nil || att.conn == nil {
+			return
+		}
+		att.conn.Claim()
+	})
+}
+
 // GridInput sends a key to an attached program, named the way NSGo names
 // keys ("ctrl+l", "left", "a"…). Keys herdr has names for go over
 // terminal.keys so the core encodes them for the program's current modes;
@@ -421,10 +434,12 @@ func (s *Store) startAttach(address string) {
 		return
 	}
 	var stream *hc.Stream
+	var attachCols, attachRows int
 	stream, err = hc.DialStream(sock, exe, hc.StreamHandler{
 		ManualCredit: true,
 		OnFramed: func() {
 			c, r := s.attachedSize(att)
+			attachCols, attachRows = c, r
 			stream.Attach(2, address, c, r)
 		},
 		OnChannel: func(channel uint32, t hc.Terminal) {
@@ -449,8 +464,13 @@ func (s *Store) startAttach(address string) {
 					return
 				}
 				stream.Focus(channel, true)
-				c, r := s.attachedSize(att)
-				stream.Resize(channel, uint16(c), uint16(r))
+				c, r := attachCols, attachRows
+				if c <= 0 || r <= 0 {
+					c, r = s.attachedSize(att)
+				}
+				// The channel opened at the size terminal.attach carried;
+				// Open sends a different wanted size at once.
+				att.conn.Open(c, r)
 				// Adopt the core's size as the pane's until layout says
 				// otherwise.
 				if t.Cols > 0 && t.Rows > 0 && att.term != nil {
@@ -471,9 +491,6 @@ func (s *Store) startAttach(address string) {
 				if s.atts[address] != att {
 					return
 				}
-				att.mu.Lock()
-				stream, ch := att.stream, att.channel
-				att.mu.Unlock()
 				if att.conn != nil {
 					att.conn.expectCoreSize(int(cols), int(rows))
 				}
@@ -482,8 +499,8 @@ func (s *Store) startAttach(address string) {
 				}
 				// A size this viewer leads is replied back; someone else's
 				// stands as the screen's size.
-				if leads && stream != nil && ch != 0 {
-					stream.Resize(ch, cols, rows)
+				if leads && att.conn != nil {
+					att.conn.writeResize(int(cols), int(rows))
 				}
 				s.bumpGrid(att)
 			})

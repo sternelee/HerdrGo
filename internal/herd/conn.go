@@ -33,12 +33,38 @@ type attachConn struct {
 	// resize that applies it must not echo another Resize back unless this
 	// viewer leads.
 	suppress [2]int
+
+	// size coalesces view box changes into KindResize frames.
+	size *hc.ScreenSize
 }
 
 func newAttachConn() *attachConn {
 	c := &attachConn{}
 	c.cond = sync.NewCond(&c.mu)
+	c.size = hc.NewScreenSize(c.writeResize, nil)
 	return c
+}
+
+// writeResize is the one place a KindResize frame goes on the wire. The
+// ScreenSize state machine calls it outside its lock.
+func (c *attachConn) writeResize(cols, rows int) {
+	c.mu.Lock()
+	stream, channel, closed := c.stream, c.channel, c.closed
+	c.mu.Unlock()
+	if stream == nil || channel == 0 || closed {
+		return
+	}
+	stream.Resize(channel, uint16(cols), uint16(rows))
+}
+
+// Open records the size terminal.attach opened the channel at.
+func (c *attachConn) Open(cols, rows int) {
+	c.size.Open(cols, rows)
+}
+
+// Claim forces the current size to be re-sent after the settle delay.
+func (c *attachConn) Claim() {
+	c.size.Claim()
 }
 
 // setStream binds the framed stream and channel once terminal.attach has
@@ -153,21 +179,22 @@ func (c *attachConn) Resize(cols, rows int) error {
 	c.mu.Lock()
 	suppressed := c.suppress == [2]int{cols, rows}
 	c.suppress = [2]int{}
-	stream, channel, closed := c.stream, c.channel, c.closed
 	c.mu.Unlock()
-	if suppressed || closed || stream == nil || channel == 0 {
+	if suppressed {
 		return nil
 	}
-	stream.Resize(channel, uint16(cols), uint16(rows))
+	c.size.Set(cols, rows)
 	return nil
 }
 
-// expectCoreSize marks a size the core's size-control frame just set, so
-// the Terminal resize that applies it does not echo a Resize frame.
+// expectCoreSize records a size the core's size-control frame just set:
+// the wanted and sent sizes follow it without sending, and the Terminal
+// resize that applies it does not echo another Resize frame.
 func (c *attachConn) expectCoreSize(cols, rows int) {
 	c.mu.Lock()
 	c.suppress = [2]int{cols, rows}
 	c.mu.Unlock()
+	c.size.Follow(cols, rows)
 }
 
 // Close unblocks a waiting Read with io.EOF. The stream itself is closed
