@@ -2,6 +2,7 @@ package herd
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -387,7 +388,7 @@ func TestReadsHerdrAppLayoutAndLabeledTerminals(t *testing.T) {
 				found1 = true
 			}
 			if p := PaneByAddress(tab, "ext2"); p != nil {
-				found2 = tab.ID == "tb-label" && tab.Title == "notes"
+				found2 = tab.ID == "tb-label" && tab.Title == ""
 			}
 		}
 		if !found1 || !found2 {
@@ -627,4 +628,85 @@ func TestDocRestartReusesOwnSpaceAndKeepsOneTab(t *testing.T) {
 	if !foundLabel {
 		t.Fatal("terminal.label never used the reused HerdrGo space id")
 	}
+}
+
+// A terminal present in two document spaces (Herdr.app's and a polluted
+// HerdrGo copy) is adopted once, from its own space, with no "where"
+// sequence number as title, and is not written back into ownSpace().
+func TestDocDedupesTerminalAcrossSpaces(t *testing.T) {
+	fc := newStoreFakeCore(t)
+	blockDoc := func(terminal string) map[string]any {
+		return map[string]any{
+			"id": "n-" + terminal, "type": "block",
+			"content": map[string]any{"terminal": terminal},
+		}
+	}
+	doc := map[string]any{
+		"version": 661,
+		"value": map[string]any{"spaces": []any{
+			map[string]any{
+				"id": "sp6f9117", "name": HerdrSpaceName, "folder": "/Users/sternelee",
+				"tabs": []any{map[string]any{"id": "tab5003", "name": "1", "root": blockDoc("t10r")}},
+			},
+			map[string]any{
+				"id": "sp9879", "name": "", "folder": "/Users/sternelee",
+				"tabs": []any{map[string]any{"id": "tb1861495", "name": "", "root": blockDoc("t10r")}},
+			},
+		}},
+	}
+	fc.hook = func(method string, params json.RawMessage) (any, map[string]any, bool) {
+		if method == "doc.get" {
+			return doc, nil, true
+		}
+		return nil, nil, false
+	}
+	st, eng, _ := testStoreWithFakeCore(t, fc)
+	eng.do(func() {
+		st.Terminals.Set([]Terminal{{
+			Address: "t10r", State: "live", Name: "t10r", Cwd: "/tmp/foreign",
+			Labels: []hc.Label{
+				{Key: labelHerdrSpace, Value: "sp9879"},
+				{Key: labelHerdrTab, Value: "tb1861495"},
+				{Key: labelWhere, Value: "PinPon / 1"},
+			},
+		}})
+		st.listsLoaded = true
+		st.loadDoc()
+	})
+	waitEngine(t, eng, "doc layout adopted", func() bool {
+		return afValue(eng, func() bool { return st.docLoaded && !st.docBusy })
+	})
+	eng.do(func() {
+		count := 0
+		var adopted *Tab
+		for _, tab := range st.Layout.Tabs {
+			if PaneByAddress(tab, "t10r") != nil {
+				count++
+				adopted = tab
+			}
+		}
+		if count != 1 {
+			t.Fatalf("layout has %d tabs showing t10r, want 1: %+v", count, st.Layout.Tabs)
+		}
+		if adopted.ID != "tb1861495" || adopted.Title != "" {
+			t.Fatalf("adopted tab = %+v, want Herdr.app's tb1861495 with empty title", adopted)
+		}
+		sp := st.ownSpace()
+		if len(sp.Tabs) != 0 {
+			t.Fatalf("ownSpace tabs = %+v, want t10r not claimed", sp.Tabs)
+		}
+		home, _ := os.UserHomeDir()
+		if sp.Folder != home {
+			t.Fatalf("ownSpace folder = %q, want home %q (not foreign terminal cwd)", sp.Folder, home)
+		}
+		// Even a local own-space tab showing the foreign terminal is not
+		// written into the shared document.
+		st.Layout.Tabs = append(st.Layout.Tabs, &Tab{
+			ID: "ownbad", SpaceID: "", Focus: "pown",
+			Root: &Node{ID: "nown", Pane: &Pane{ID: "pown", Address: "t10r"}},
+		})
+		if sp := st.ownSpace(); len(sp.Tabs) != 0 {
+			t.Fatalf("ownSpace tabs = %+v, want foreign-terminal tab discarded", sp.Tabs)
+		}
+	})
 }

@@ -136,29 +136,57 @@ func (s *Store) tabDocName(tab *Tab, index int) string {
 }
 
 // spaceFolder is the focused pane's folder, else a live terminal's
-// folder, else home.
+// folder, else home. Only this app's own terminals count: another
+// client's terminal is not ours to follow.
 func (s *Store) spaceFolder() string {
-	if cwd := s.inheritCwd(); cwd != "" {
-		return cwd
+	addr := s.Selected.Get()
+	if tab := s.Layout.ActiveTab(); tab != nil {
+		if _, p := FindPane(tab, tab.Focus); p != nil && p.Address != "" {
+			addr = p.Address
+		}
+	}
+	if addr != "" && !s.isForeignTerminal(addr) {
+		if d := s.GridDir(addr); d != "" {
+			return d
+		}
+		if t, ok := s.findTerminal(addr); ok {
+			if cwd := terminalCwd(t); cwd != "" {
+				return cwd
+			}
+		}
 	}
 	for _, t := range s.Terminals.Get() {
-		if !t.Live() {
+		if !t.Live() || !s.isOwnSpaceID(labelValue(t.Labels, labelHerdrSpace)) {
 			continue
 		}
-		if t.Cwd != "" {
-			return t.Cwd
-		}
-		if t.Foreground != nil && t.Foreground.Cwd != "" {
-			return t.Foreground.Cwd
-		}
-		if t.ForegroundCwd != "" {
-			return t.ForegroundCwd
+		if cwd := terminalCwd(t); cwd != "" {
+			return cwd
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		return home
 	}
 	return ""
+}
+
+func terminalCwd(t Terminal) string {
+	if t.Cwd != "" {
+		return t.Cwd
+	}
+	if t.Foreground != nil && t.Foreground.Cwd != "" {
+		return t.Foreground.Cwd
+	}
+	return t.ForegroundCwd
+}
+
+// isForeignTerminal reports whether the known terminal at addr carries
+// another space's herdr.space label.
+func (s *Store) isForeignTerminal(addr string) bool {
+	if t, ok := s.findTerminal(addr); ok {
+		sp := labelValue(t.Labels, labelHerdrSpace)
+		return sp != "" && !s.isOwnSpaceID(sp)
+	}
+	return false
 }
 
 // launchLabels are the labels a terminal.run call carries so Herdr.app can
@@ -384,10 +412,10 @@ func (s *Store) ownSpace() docSpace {
 		if s.listsLoaded && !tabHasLivePane(tab, live) {
 			continue
 		}
-		// A tab that only shows terminals another space owns would be
-		// written into ours and then appear in both places: the terminal
-		// belongs to its own space's tab, not to a second one of ours.
-		if s.tabShowsOnlyForeign(tab) {
+		// A tab showing a terminal another space owns would be written
+		// into ours and then appear in both places: the terminal belongs
+		// to its own space's tab, not to a second one of ours.
+		if s.tabShowsForeignTerminal(tab) {
 			continue
 		}
 		sp.Tabs = append(sp.Tabs, docTab{ID: tab.ID, Name: tab.Title, Root: docNodeFromLayout(tab.Root)})
@@ -395,22 +423,20 @@ func (s *Store) ownSpace() docSpace {
 	return sp
 }
 
-// tabShowsOnlyForeign reports whether every terminal a tab shows carries
-// another space's herdr.space: such a tab is a view of that space's
+// tabShowsForeignTerminal reports whether any pane of a tab shows a
+// terminal another space owns: such a tab is a view of that space's
 // terminal, not a tab of ours to write into the shared document.
-func (s *Store) tabShowsOnlyForeign(tab *Tab) bool {
-	seen := false
+func (s *Store) tabShowsForeignTerminal(tab *Tab) bool {
 	for _, p := range AllPanes(tab) {
 		if p.Address == "" {
 			continue
 		}
-		seen = true
 		sp := s.terminalSpace(p.Address)
-		if sp == "" || s.isOwnSpaceID(sp) {
-			return false
+		if sp != "" && !s.isOwnSpaceID(sp) {
+			return true
 		}
 	}
-	return seen
+	return false
 }
 
 // terminalSpace is the herdr.space label of the terminal at addr.
@@ -639,6 +665,29 @@ func (s *Store) tabFromDoc(dt docTabInfo) *Tab {
 	return tab
 }
 
+// docTabHasForeignTerminal reports whether a document tab shows a live
+// terminal whose herdr.space label names a different space than the tab's.
+func (s *Store) docTabHasForeignTerminal(dt docTabInfo) bool {
+	for _, a := range dt.Addresses {
+		if a == "" {
+			continue
+		}
+		t, ok := s.findTerminal(a)
+		if !ok {
+			continue
+		}
+		sp := labelValue(t.Labels, labelHerdrSpace)
+		if sp == "" {
+			continue
+		}
+		same := sp == dt.SpaceID || (s.isOwnSpaceID(sp) && s.isOwnSpaceID(dt.SpaceID))
+		if !same {
+			return true
+		}
+	}
+	return false
+}
+
 // applyDocTabs brings Herdr.app's layout into the local workspace. A fresh
 // workspace adopts the document's tabs; otherwise missing external tabs are
 // added without disturbing local ones. Returns whether the layout changed.
@@ -677,6 +726,23 @@ func (s *Store) applyDocTabs(tabs []docTabInfo) bool {
 			if len(addrs) == 0 {
 				continue
 			}
+			// Never adopt a tab for an address another tab already shows,
+			// whatever space either tab comes from.
+			dup := false
+			for _, a := range addrs {
+				if shown[a] {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			// A terminal labeled with another space must not be pulled
+			// into this tab's space; skip the stray copy.
+			if s.docTabHasForeignTerminal(dt) {
+				continue
+			}
 			tab := s.tabFromDoc(dt)
 			if existingID[tab.ID] && len(restored) > 0 {
 				tab.ID = s.Layout.id("tab")
@@ -699,17 +765,19 @@ func (s *Store) applyDocTabs(tabs []docTabInfo) bool {
 			continue // our own space is the local layout
 		}
 		addrs := docLive(dt)
-		if len(addrs) == 0 || existingID[dt.ID] {
+		if len(addrs) == 0 || existingID[dt.ID] || s.docTabHasForeignTerminal(dt) {
 			continue
 		}
-		missing := false
+		// Any address already shown in any tab means adopting this tab
+		// would duplicate a terminal.
+		dup := false
 		for _, a := range addrs {
-			if !shown[a] {
-				missing = true
+			if shown[a] {
+				dup = true
 				break
 			}
 		}
-		if !missing {
+		if dup {
 			continue
 		}
 		tab := s.tabFromDoc(dt)
@@ -765,18 +833,14 @@ func (s *Store) adoptLabeled(terms []Terminal) bool {
 		}
 		paneID := s.Layout.id("p")
 		if existing == nil {
-			title := ""
-			if where := labelValue(term.Labels, labelWhere); where != "" {
-				if i := strings.LastIndex(where, " / "); i >= 0 {
-					title = strings.TrimSpace(where[i+3:])
-				}
-			}
+			// Leave the title empty so the UI names the tab after its
+			// terminal; the "where" label's sequence number is not a name.
 			tabID := labelTab
 			if tabID == "" || s.tabIDTaken(tabID) {
 				tabID = s.Layout.id("tab")
 			}
 			tab := &Tab{
-				ID: tabID, Title: title, SpaceID: space,
+				ID: tabID, SpaceID: space,
 				Root:  &Node{ID: s.Layout.id("n"), Pane: &Pane{ID: paneID, Address: term.Address}},
 				Focus: paneID,
 			}
