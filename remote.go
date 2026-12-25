@@ -12,103 +12,208 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/nsgo-dev/nsgo/core"
-
 	"sternelee/herdr-go/internal/relay"
 )
 
-var (
-	remoteMu     sync.Mutex
-	remoteCancel context.CancelFunc
-	remoteLAN    *relay.LAN
-)
+// runner is the part of *relay.Agent the controller drives; tests inject a
+// fake to count starts and stops without dialing anything.
+type runner interface {
+	Run(context.Context) error
+	Stop()
+}
 
-// startRemote turns on the relay agent and the LAN endpoint against
-// relayURL. It does nothing without a server address: relay sync is opt-in.
-func startRemote(relayURL string) {
-	relayURL = strings.TrimSpace(relayURL)
-	if relayURL == "" {
+// lanRunner is the part of *relay.LAN the controller drives.
+type lanRunner interface {
+	Stop()
+	Addr() string
+}
+
+// remoteCtl owns the running relay agent and LAN endpoint. All state
+// changes go through Sync/Stop under one mutex, so rapid toggles never run
+// two agents at once.
+type remoteCtl struct {
+	mu sync.Mutex
+
+	url     string
+	on      bool
+	running bool
+	cancel  context.CancelFunc
+	agent   runner
+	lan     lanRunner
+
+	// Injection points (tests replace these; nil means the real
+	// relay.Load / relay.Save / relay.Agent / relay.LAN).
+	newAgent    func(p relay.Pairing) runner
+	loadPairing func() (relay.Pairing, error)
+	savePairing func(relay.Pairing) error
+	startLAN    func(addr, code string) (lanRunner, error)
+	// onLink, when set, receives the phone connect link while sync is on
+	// and "" when it turns off.
+	onLink func(link string)
+}
+
+// newRemoteCtl returns a controller wired to the real relay package.
+func newRemoteCtl() *remoteCtl {
+	return &remoteCtl{
+		newAgent: func(p relay.Pairing) runner {
+			return &relay.Agent{Pairing: p}
+		},
+		loadPairing: relay.Load,
+		savePairing: relay.Save,
+		startLAN: func(addr, code string) (lanRunner, error) {
+			lan := &relay.LAN{Code: code, Dial: relay.DialCore}
+			if err := lan.Start(addr); err != nil {
+				return nil, err
+			}
+			return lan, nil
+		},
+	}
+}
+
+// makeRemoteCtl lets tests substitute a controller with a fake agent.
+var makeRemoteCtl = newRemoteCtl
+
+func (c *remoteCtl) fillDefaults() {
+	if c.newAgent == nil {
+		c.newAgent = func(p relay.Pairing) runner { return &relay.Agent{Pairing: p} }
+	}
+	if c.loadPairing == nil {
+		c.loadPairing = relay.Load
+	}
+	if c.savePairing == nil {
+		c.savePairing = relay.Save
+	}
+	if c.startLAN == nil {
+		c.startLAN = func(addr, code string) (lanRunner, error) {
+			lan := &relay.LAN{Code: code, Dial: relay.DialCore}
+			if err := lan.Start(addr); err != nil {
+				return nil, err
+			}
+			return lan, nil
+		}
+	}
+}
+
+// normalizeRelayURL trims whitespace and trailing slashes from a relay
+// server address.
+func normalizeRelayURL(s string) string {
+	s = strings.TrimSpace(s)
+	for strings.HasSuffix(s, "/") {
+		if strings.HasSuffix(s, "://") {
+			break
+		}
+		s = strings.TrimSuffix(s, "/")
+	}
+	return s
+}
+
+// validRelayURL reports whether s is a ws:// or wss:// address with a host.
+func validRelayURL(s string) bool {
+	s = normalizeRelayURL(s)
+	var rest string
+	switch {
+	case strings.HasPrefix(s, "wss://"):
+		rest = strings.TrimPrefix(s, "wss://")
+	case strings.HasPrefix(s, "ws://"):
+		rest = strings.TrimPrefix(s, "ws://")
+	default:
+		return false
+	}
+	return rest != "" && !strings.HasPrefix(rest, "/")
+}
+
+// Sync applies the Settings state: it starts the relay agent and LAN
+// endpoint only when on and url is a valid server address, stops both when
+// off or invalid, and is a no-op when already running for the same url.
+func (c *remoteCtl) Sync(url string, on bool) {
+	url = normalizeRelayURL(url)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.fillDefaults()
+	if !on || url == "" || !validRelayURL(url) {
+		c.stopLocked()
 		return
 	}
-	if relayEnv("HERDR_RELAY") && relayEnv("HERDR_LAN") {
+	if c.running && c.on && c.url == url {
 		return
 	}
-	stopRemote()
-	pairing, err := relay.Load()
+	c.stopLocked()
+	c.url, c.on = url, true
+
+	pairing, err := c.loadPairing()
 	if err != nil {
 		log.Printf("relay: %v", err)
+		c.running = false
 		return
 	}
 	if pairing.Code == "" {
+		c.running = false
 		return
 	}
-	pairing.Relay = relayURL
-	if err := relay.Save(pairing); err != nil {
-		log.Printf("relay: save pairing: %v", err)
+	// The setting overrides relay.json's default server without changing
+	// what relay.Load itself returns for an unconfigured pairing.
+	pairing.Relay = url
+	if c.onLink != nil {
+		c.onLink(relay.Link(pairing))
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	remoteMu.Lock()
-	remoteCancel = cancel
-	remoteMu.Unlock()
-	if lanAddr := lanEndpoint(); lanAddr != "" {
-		lan := &relay.LAN{Code: pairing.Code, Dial: relay.DialCore}
-		if err := lan.Start(lanAddr); err != nil {
-			log.Printf("relay: lan endpoint: %v", err)
-		} else {
-			remoteMu.Lock()
-			remoteLAN = lan
-			remoteMu.Unlock()
-			log.Printf("relay: lan endpoint on ws://%s", lan.Addr())
+	if c.savePairing != nil {
+		if err := c.savePairing(pairing); err != nil {
+			log.Printf("relay: save pairing: %v", err)
 		}
 	}
-	if off := relayEnv("HERDR_RELAY"); off {
-		return
-	}
-	agent := &relay.Agent{Pairing: pairing}
-	go func() {
-		if err := agent.Run(ctx); err != nil {
-			log.Printf("relay: agent: %v", err)
+
+	if !lanEndpointOff() {
+		if lanAddr := lanEndpoint(); lanAddr != "" {
+			lan, err := c.startLAN(lanAddr, pairing.Code)
+			if err != nil {
+				log.Printf("relay: lan endpoint: %v", err)
+			} else {
+				c.lan = lan
+				log.Printf("relay: lan endpoint on ws://%s", lan.Addr())
+			}
 		}
-	}()
-	log.Printf("relay: agent dialing %s; phone link %s", pairing.Relay, relay.Link(pairing))
+	}
+	if !relayEnv("HERDR_RELAY") {
+		ctx, cancel := context.WithCancel(context.Background())
+		agent := c.newAgent(pairing)
+		c.cancel, c.agent = cancel, agent
+		go func() {
+			if err := agent.Run(ctx); err != nil {
+				log.Printf("relay: agent: %v", err)
+			}
+		}()
+		log.Printf("relay: agent dialing %s; phone link %s", pairing.Relay, relay.Link(pairing))
+	}
+	c.running = true
 }
 
-// stopRemote stops the relay agent and the LAN endpoint startRemote ran.
-func stopRemote() {
-	remoteMu.Lock()
-	cancel, lan := remoteCancel, remoteLAN
-	remoteCancel, remoteLAN = nil, nil
-	remoteMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if lan != nil {
-		lan.Stop()
-	}
+// Stop stops the running relay agent and LAN endpoint (if any).
+func (c *remoteCtl) Stop() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.fillDefaults()
+	c.stopLocked()
 }
 
-// setRelay turns relay sync on or off. Turning it on needs a server
-// address: without one the toggle stays off.
-func setRelay(url *core.Signal[string], on *core.Signal[bool], link *core.Signal[string], want bool) {
-	if want && strings.TrimSpace(url.Get()) == "" {
-		on.Set(false)
-		link.Set("")
-		return
+// stopLocked cancels the agent's context, stops the agent and LAN endpoint
+// and clears the controller's state. c.mu is held.
+func (c *remoteCtl) stopLocked() {
+	if c.cancel != nil {
+		c.cancel()
+		c.cancel = nil
 	}
-	on.Set(want)
-	if !want {
-		stopRemote()
-		link.Set("")
-		return
+	if c.agent != nil {
+		c.agent.Stop()
+		c.agent = nil
 	}
-	u := strings.TrimSpace(url.Get())
-	url.Set(u)
-	if p, err := relay.Load(); err == nil {
-		p.Relay = u
-		_ = relay.Save(p)
-		link.Set(relay.Link(p))
+	if c.lan != nil {
+		c.lan.Stop()
+		c.lan = nil
 	}
-	go startRemote(u)
+	c.url, c.on, c.running = "", false, false
+	if c.onLink != nil {
+		c.onLink("")
+	}
 }
 
 func lanEndpoint() string {

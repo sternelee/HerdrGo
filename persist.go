@@ -72,6 +72,7 @@ func loadSettings() lookSettings {
 		s.TerminalScale = s.Scale
 	}
 	s.Scale = 0
+	s.RelayURL = normalizeRelayURL(s.RelayURL)
 	return s
 }
 
@@ -291,6 +292,27 @@ func itoaSafe(n int) string {
 	return string(b[i:])
 }
 
+// lookSettingsFromSignals snapshots every looked-up setting into the
+// persisted form.
+func lookSettingsFromSignals(theme *core.Signal[string],
+	termScale, chatScale, lineH, cellW *core.Signal[float32],
+	termFont, chatFont *core.Signal[string], sidebarMode *core.Signal[string],
+	relayURL *core.Signal[string], relayOn *core.Signal[bool]) lookSettings {
+	tf, cf := termFont.Get(), chatFont.Get()
+	return lookSettings{
+		Theme:         theme.Get(),
+		TerminalScale: termScale.Get(),
+		ChatScale:     chatScale.Get(),
+		LineHeight:    lineH.Get(),
+		CellWidth:     cellW.Get(),
+		TerminalFont:  &tf,
+		ChatFont:      &cf,
+		SidebarMode:   sidebarMode.Get(),
+		RelayURL:      normalizeRelayURL(relayURL.Get()),
+		RelayOn:       relayOn.Get(),
+	}
+}
+
 // persistWorkspace watches the layout and Look settings: the layout saves
 // throttled (600 ms after a change), settings on change.
 func persistWorkspace(cx *core.Scope, store *herd.Store, theme *core.Signal[string],
@@ -323,18 +345,7 @@ func persistWorkspace(cx *core.Scope, store *herd.Store, theme *core.Signal[stri
 			termFont.Get(), chatFont.Get(), sidebarMode.Get(), relayURL.Get(), relayOn.Get())))
 		return int(h.Sum32())
 	}, func(int) {
-		tf, cf := termFont.Get(), chatFont.Get()
-		saveSettings(lookSettings{
-			Theme:         theme.Get(),
-			TerminalScale: termScale.Get(),
-			ChatScale:     chatScale.Get(),
-			LineHeight:    lineH.Get(),
-			CellWidth:     cellW.Get(),
-			TerminalFont:  &tf,
-			ChatFont:      &cf,
-			SidebarMode:   sidebarMode.Get(),
-			RelayURL:      relayURL.Get(),
-			RelayOn:       relayOn.Get(),
-		})
+		saveSettings(lookSettingsFromSignals(theme, termScale, chatScale, lineH, cellW,
+			termFont, chatFont, sidebarMode, relayURL, relayOn))
 	})
 }

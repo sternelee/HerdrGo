@@ -15,8 +15,6 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
-
-	"sternelee/herdr-go/internal/relay"
 )
 
 // clampLook keeps a Look multiplier in range; zero or out-of-range values
@@ -103,20 +101,6 @@ func Root(cx *core.Scope) core.Node {
 	store := herd.NewStore(cx)
 	store.SavedTabs, store.SavedActive = loadTabs()
 	store.Connect()
-	// Relay sync is opt-in: it runs only with a server address set and the
-	// switch turned on.
-	relayURL := core.NewSignal(cx, strings.TrimSpace(saved.RelayURL))
-	relayOn := core.NewSignal(cx, saved.RelayOn && strings.TrimSpace(saved.RelayURL) != "")
-	// relayLink is what a phone opens to reach this herd, shown in Settings
-	// once relay sync is on.
-	relayLink := core.NewSignal(cx, "")
-	if relayOn.Get() {
-		if p, err := relay.Load(); err == nil {
-			p.Relay = strings.TrimSpace(relayURL.Get())
-			relayLink.Set(relay.Link(p))
-		}
-		go startRemote(relayURL.Get())
-	}
 	draft := core.NewSignal(cx, "")
 	themeName := saved.Theme
 	if themeName == "" {
@@ -140,6 +124,22 @@ func Root(cx *core.Scope) core.Node {
 	termFont := core.NewSignal(cx, termFontDefault)
 	chatFont := core.NewSignal(cx, chatFontDefault)
 	sidebarMode := core.NewSignal(cx, normalizeSidebarMode(saved.SidebarMode))
+	// Relay sync is opt-in: it runs only with a server address set and the
+	// switch turned on.
+	relayURL := core.NewSignal(cx, normalizeRelayURL(saved.RelayURL))
+	relayOn := core.NewSignal(cx, saved.RelayOn && validRelayURL(saved.RelayURL))
+	// relayLink is what a phone opens to reach this herd, shown in Settings
+	// once relay sync is on.
+	relayLink := core.NewSignal(cx, "")
+	remote := makeRemoteCtl()
+	remote.onLink = relayLink.Set
+	remote.Sync(relayURL.Get(), relayOn.Get())
+	saveLook := func() {
+		if persistOn() {
+			saveSettings(lookSettingsFromSignals(theme, termScale, chatScale, lineMul, cellMul,
+				termFont, chatFont, sidebarMode, relayURL, relayOn))
+		}
+	}
 	look := appLook{termScale: termScale, chatScale: chatScale, termFont: termFont, chatFont: chatFont}
 	lookLineH, lookCellW = lineMul, cellMul
 	peekTerminal = store.PeekOpen
@@ -202,7 +202,7 @@ func Root(cx *core.Scope) core.Node {
 	return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
 		shell,
 		peekOverlay(cx, store, theme, look),
-		settingsSheet(cx, theme, settingsOpen, termScale, chatScale, lineMul, cellMul, termFont, chatFont, relayURL, relayOn, relayLink),
+		settingsSheet(cx, theme, settingsOpen, termScale, chatScale, lineMul, cellMul, termFont, chatFont, relayURL, relayOn, relayLink, remote, saveLook),
 		renameSheet(cx, store, renameOpen, renameDraft),
 		machineSheet(cx, store, addMachineOpen, machineTarget, machineName),
 		palette(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, termScale, addMachineOpen),
@@ -996,7 +996,8 @@ func renameSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], dra
 func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal[bool],
 	termScale, chatScale, lineMul, cellMul *core.Signal[float32],
 	termFont, chatFont *core.Signal[string],
-	relayURL *core.Signal[string], relayOn *core.Signal[bool], relayLink *core.Signal[string]) core.Node {
+	relayURL *core.Signal[string], relayOn *core.Signal[bool], relayLink *core.Signal[string],
+	remote *remoteCtl, saveNow func()) core.Node {
 	opts := make([]ui.Option[string], 0, len(uiThemeNames()))
 	for _, name := range uiThemeNames() {
 		opts = append(opts, ui.Option[string]{Value: name, Label: name})
@@ -1072,30 +1073,89 @@ func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal
 				OnChange: func(v string) {
 					relayURL.Set(v)
 					if relayOn.Get() {
-						setRelay(relayURL, relayOn, relayLink, strings.TrimSpace(v) != "")
+						if validRelayURL(v) {
+							if remote != nil {
+								remote.Sync(v, true)
+							}
+						} else {
+							relayOn.Set(false)
+							if remote != nil {
+								remote.Sync(v, false)
+							}
+						}
+					}
+					if saveNow != nil {
+						saveNow()
 					}
 				},
 				TestID: "relay-url",
 			},
 			hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
-				ui.ToggleButton{
-					Text: "Relay sync", Label: "Enable relay sync",
-					On:       func() bool { return relayOn.Get() },
-					OnChange: func(on bool) { setRelay(relayURL, relayOn, relayLink, on) },
-					TestID:   "relay-toggle",
+				ui.Button{
+					TextFunc: func() string {
+						if relayOn.Get() {
+							return "Disable relay"
+						}
+						return "Enable relay"
+					},
+					LabelFunc: func() string {
+						if relayOn.Get() {
+							return "Disable relay"
+						}
+						return "Enable relay"
+					},
+					Variant: ui.ButtonSecondary,
+					Disabled: func() bool {
+						return strings.TrimSpace(relayURL.Get()) == ""
+					},
+					OnPress: func() {
+						if relayOn.Get() {
+							relayOn.Set(false)
+							if remote != nil {
+								remote.Sync(relayURL.Get(), false)
+							}
+							if saveNow != nil {
+								saveNow()
+							}
+							return
+						}
+						url := normalizeRelayURL(relayURL.Get())
+						if !validRelayURL(url) {
+							relayOn.Set(false)
+							if remote != nil {
+								remote.Sync(url, false)
+							}
+							if saveNow != nil {
+								saveNow()
+							}
+							return
+						}
+						relayOn.Set(true)
+						if saveNow != nil {
+							saveNow()
+						}
+						if remote != nil {
+							remote.Sync(url, true)
+						}
+					},
+					TestID: "relay-toggle",
 				},
 				core.Text{
 					ContentFunc: func() string {
+						url := normalizeRelayURL(relayURL.Get())
 						switch {
+						case url != "" && !validRelayURL(url):
+							return "Invalid address — must start with ws:// or wss://"
 						case relayOn.Get():
-							return "Relay sync is on"
-						case strings.TrimSpace(relayURL.Get()) == "":
-							return "Set a server address first"
+							return "On · " + url + " — Relay sync is on"
+						case url == "":
+							return "Off — Set a server address"
+						default:
+							return "Off"
 						}
-						return "Relay sync is off"
 					},
 					Style:  core.Style{FontSize: 12, Color: c.Muted()},
-					TestID: "relay-state",
+					TestID: "relay-status",
 				},
 			}),
 			core.Dynamic(func(cx *core.Scope) core.Node {

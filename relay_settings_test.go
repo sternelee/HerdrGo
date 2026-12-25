@@ -15,19 +15,17 @@ func TestRelaySettingsNeedAnAddress(t *testing.T) {
 	if !app.Exists("id:relay-url") || !app.Exists("id:relay-toggle") {
 		t.Fatal("relay controls are missing from Settings")
 	}
-	if got := app.Find("id:relay-state").Text; !strings.Contains(got, "Set a server address") {
+	if got := app.Find("id:relay-status").Text; !strings.Contains(got, "Set a server address") {
 		t.Fatalf("relay state = %q, want the hint to set an address", got)
 	}
-	app.Press("id:relay-toggle")
-	app.Settle()
-	if got := app.Find("id:relay-state").Text; !strings.Contains(got, "Set a server address") {
-		t.Fatalf("relay turned on with no address: %q", got)
+	if !app.Find("id:relay-toggle").Props.Disabled {
+		t.Fatal("relay toggle should be disabled with no address")
 	}
 	app.Type("id:relay-url", "wss://relay.example.test")
 	app.Settle()
 	app.Press("id:relay-toggle")
 	app.Settle()
-	if got := app.Find("id:relay-state").Text; !strings.Contains(got, "Relay sync is on") {
+	if got := app.Find("id:relay-status").Text; !strings.Contains(got, "Relay sync is on") {
 		t.Fatalf("relay state = %q, want on", got)
 	}
 	// With relay sync on, the phone's connect link is shown.
