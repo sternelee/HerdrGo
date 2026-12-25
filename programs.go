@@ -32,6 +32,7 @@ var tileColors = map[string][2]uint32{
 	"codex":     {0xf7f7f7, 0x1a1a1a},
 	"pi":        {0x8b5cf6, 0xffffff},
 	"gemini":    {0x4285f4, 0xffffff},
+	"grok":      {0x141414, 0xffffff},
 	"opencode":  {0x1f2937, 0xffffff},
 	"aider":     {0x7c3aed, 0xffffff},
 	"amp":       {0xef4444, 0xffffff},
@@ -130,10 +131,29 @@ var shells = map[string]bool{
 	"cmd": true, "powershell": true,
 }
 
+// coreAgentNames are the coding agents herdr-core reports that have no brand
+// mark yet: they still get the generic agent tile and count as agents in the
+// sidebar's Agents view, so aliases such as "cursor-agent" do not vanish into
+// a hash-coloured square.
+var coreAgentNames = map[string]string{
+	"copilot": "Copilot", "cursor": "Cursor", "kiro": "Kiro", "agy": "Antigravity",
+	"qodercli": "Qoder", "kilo": "Kilo Code", "qwen": "Qwen Code", "kimi": "Kimi",
+	"devin": "Devin", "droid": "Droid", "cline": "Cline", "goose": "Goose",
+	"hermes": "Hermes", "mastracode": "Mastra Code", "letta": "Letta", "crush": "Crush",
+}
+
 func init() {
+	for name, label := range coreAgentNames {
+		if _, ok := programs[name]; ok {
+			continue
+		}
+		programs[name] = program{Name: label, Glyph: lucide.Bot, Agent: true}
+	}
 	for name, p := range programs {
 		if tc, ok := tileColors[name]; ok {
 			p.TileBg, p.TileFg = tc[0], tc[1]
+		} else if p.Agent && p.TileBg == 0 {
+			p.TileBg, p.TileFg = 0x1f2937, 0xffffff
 		}
 		programs[name] = p
 	}
@@ -144,10 +164,38 @@ func init() {
 	}
 }
 
+// programAliases folds the names herdr-core and npm report a coding agent
+// under onto the program table's key, as alma's hubsnap.go does. Without
+// this "gemini-cli" or "grok-build" falls through to a hash-coloured tile
+// and Agents misses the terminal.
+var programAliases = map[string]string{
+	"claude-code":     "claude",
+	"github-copilot":  "copilot",
+	"cursor-agent":    "cursor",
+	"kiro-cli":        "kiro",
+	"antigravity":     "agy",
+	"antigravity-cli": "agy",
+	"qoder":           "qodercli",
+	"kilo-code":       "kilo",
+	"kilocode":        "kilo",
+	"open-code":       "opencode",
+	"open_code":       "opencode",
+	"qwen-code":       "qwen",
+	"gemini-cli":      "gemini",
+	"kimi-cli":        "kimi",
+	"grok-cli":        "grok",
+	"grok-build":      "grok",
+	"omp":             "pi",
+}
+
 // programOf returns how a program shows, by process name.
 func programOf(name string) program {
 	name = strings.TrimPrefix(baseName(name), "-")
-	if p, ok := programs[strings.ToLower(name)]; ok {
+	key := strings.ToLower(name)
+	if alias, ok := programAliases[key]; ok {
+		key = alias
+	}
+	if p, ok := programs[key]; ok {
 		return p
 	}
 	if name == "" {
