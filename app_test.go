@@ -31,8 +31,7 @@ func TestDemoHerd(t *testing.T) {
 	t.Setenv("HERDR_RELAY", "off")
 	t.Setenv("HERDR_LAN", "off")
 	app := nsgotest.Start(t, Root)
-	// On a phone the sidebar starts folded; the toggle opens it.
-	app.Press("role:button Machines and agents")
+	// The sidebar starts expanded, on phones too.
 	if !app.Exists("id:agents") {
 		t.Fatal("the agents sidebar is missing")
 	}
@@ -53,7 +52,6 @@ func TestSelectAndSend(t *testing.T) {
 	app := nsgotest.Start(t, Root)
 	// On a phone the sidebar starts folded; open it, then pick t2, the
 	// codex agent in the demo. It opens in the terminal grid.
-	app.Press("role:button Machines and agents")
 	app.Press("id:agent-t2")
 	app.Settle()
 	if name := app.Find("id:open-name").Text; !strings.Contains(name, "codex") {
@@ -84,7 +82,6 @@ func TestLiveUI(t *testing.T) {
 	app := nsgotest.Start(t, Root)
 	// A real core opens in the grid: wait for the terminal list, pick the
 	// first agent row, and the live screen comes in.
-	app.Press("role:button Machines and agents")
 	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agents") })
 	addr := firstLiveTerminal(t)
 	if addr == "" {

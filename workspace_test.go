@@ -48,6 +48,7 @@ func TestSplitPanes(t *testing.T) {
 	}
 	// The focused pane is t2 (grid); split down has no free demo terminal
 	// left after t2? t3 is free, so it gets t3.
+	app.Press("id:pane-t2")
 	app.Press("id:split-down")
 	app.Settle()
 	if !app.Exists("id:pane-t3") {
@@ -188,7 +189,6 @@ func TestFocusPaneDirection(t *testing.T) {
 // The sidebar filter narrows agents by name and clears on Esc.
 func TestSidebarFilter(t *testing.T) {
 	app := startDemo(t)
-	app.Press("role:button Machines and agents")
 	app.Settle()
 	if !app.Exists("id:agent-t1") || !app.Exists("id:agent-t2") {
 		t.Fatal("agents missing before filtering")
@@ -212,7 +212,6 @@ func TestSidebarFilter(t *testing.T) {
 // An agent that finished unseen shows a Done dot; looking at it clears it.
 func TestUnseenDone(t *testing.T) {
 	app := startDemo(t)
-	app.Press("role:button Machines and agents")
 	app.Settle()
 	if !app.Exists("id:unseen-t3") {
 		// The dot view exists either way; its child is the indicator.
@@ -220,12 +219,7 @@ func TestUnseenDone(t *testing.T) {
 			t.Fatal("t3 missing")
 		}
 	}
-	// Selecting t3 marks it seen.
-	app.Press("id:agent-t3")
-	app.Settle()
-	app.Press("role:button Machines and agents")
-	app.Settle()
-	// The unseen indicator has no dot child now; texts show t3's status.
+	// Selecting t3 (on the phone it folds the sidebar) marks it seen.
 	app.Press("id:agent-t3")
 	app.Settle()
 }
@@ -279,7 +273,6 @@ func TestAddMachineSheet(t *testing.T) {
 func TestSelectAllInGrid(t *testing.T) {
 	app := startDemo(t)
 	// Open t2 in the grid.
-	app.Press("role:button Machines and agents")
 	app.Press("id:agent-t2")
 	app.Settle()
 	app.Press("id:palette-button")
@@ -369,5 +362,34 @@ func TestLayoutPreset(t *testing.T) {
 	app.Settle()
 	if app.Exists("id:pane-t2") {
 		t.Fatal("single preset left an extra pane")
+	}
+}
+
+// On a phone the sidebar starts expanded as a drawer; picking an agent
+// folds it, the header toggle opens it again, and the backdrop closes it.
+func TestPhoneSidebarDrawer(t *testing.T) {
+	app := startDemo(t)
+	if !app.Exists("id:sidebar-drawer") || !app.Exists("id:agent-t1") {
+		t.Fatal("the sidebar did not start expanded")
+	}
+	// The workspace is still usable beneath the drawer.
+	app.Press("id:agent-t2")
+	app.Settle()
+	if app.Exists("id:sidebar-drawer") {
+		t.Fatal("picking an agent did not fold the drawer")
+	}
+	if !app.Exists("id:grid") {
+		t.Fatal("the agent did not open")
+	}
+	// The toggle opens the drawer again; the backdrop closes it.
+	app.Press("id:sidebar-toggle")
+	app.Settle()
+	if !app.Exists("id:sidebar-drawer") {
+		t.Fatal("the toggle did not reopen the drawer")
+	}
+	app.Press("id:sidebar-backdrop")
+	app.Settle()
+	if app.Exists("id:sidebar-drawer") {
+		t.Fatal("the backdrop did not close the drawer")
 	}
 }

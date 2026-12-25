@@ -82,7 +82,6 @@ func TestOSC8LinkOpens(t *testing.T) {
 // The grid draws the cursor as an absolute overlay, whatever its shape.
 func TestCursorOverlay(t *testing.T) {
 	app := startDemo(t)
-	app.Press("role:button Machines and agents")
 	app.Press("id:agent-t2")
 	app.Settle()
 	if !app.Exists("id:grid") {
@@ -96,7 +95,6 @@ func TestCursorOverlay(t *testing.T) {
 // Scrollbar/grid still renders the demo screen's text after the overlay.
 func TestGridRowsStillRender(t *testing.T) {
 	app := startDemo(t)
-	app.Press("role:button Machines and agents")
 	app.Press("id:agent-t2")
 	app.Settle()
 	found := false
