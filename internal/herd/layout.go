@@ -151,6 +151,19 @@ func paneByAddress(n *Node, address string) *Pane {
 	return paneByAddress(n.B, address)
 }
 
+// FindAddress finds the tab and pane already showing address, if any.
+func (l *Layout) FindAddress(address string) (int, *Pane) {
+	if l == nil || address == "" {
+		return -1, nil
+	}
+	for i, t := range l.Tabs {
+		if p := PaneByAddress(t, address); p != nil {
+			return i, p
+		}
+	}
+	return -1, nil
+}
+
 // AllPanes lists every pane of a tab in tree order.
 func AllPanes(t *Tab) []*Pane {
 	if t == nil {

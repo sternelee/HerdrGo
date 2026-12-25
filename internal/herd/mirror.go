@@ -384,9 +384,43 @@ func (s *Store) ownSpace() docSpace {
 		if s.listsLoaded && !tabHasLivePane(tab, live) {
 			continue
 		}
+		// A tab that only shows terminals another space owns would be
+		// written into ours and then appear in both places: the terminal
+		// belongs to its own space's tab, not to a second one of ours.
+		if s.tabShowsOnlyForeign(tab) {
+			continue
+		}
 		sp.Tabs = append(sp.Tabs, docTab{ID: tab.ID, Name: tab.Title, Root: docNodeFromLayout(tab.Root)})
 	}
 	return sp
+}
+
+// tabShowsOnlyForeign reports whether every terminal a tab shows carries
+// another space's herdr.space: such a tab is a view of that space's
+// terminal, not a tab of ours to write into the shared document.
+func (s *Store) tabShowsOnlyForeign(tab *Tab) bool {
+	seen := false
+	for _, p := range AllPanes(tab) {
+		if p.Address == "" {
+			continue
+		}
+		seen = true
+		sp := s.terminalSpace(p.Address)
+		if sp == "" || s.isOwnSpaceID(sp) {
+			return false
+		}
+	}
+	return seen
+}
+
+// terminalSpace is the herdr.space label of the terminal at addr.
+func (s *Store) terminalSpace(addr string) string {
+	for _, t := range s.Terminals.Get() {
+		if t.Address == addr {
+			return labelValue(t.Labels, labelHerdrSpace)
+		}
+	}
+	return ""
 }
 
 // liveAddresses is the set of terminal addresses currently live.

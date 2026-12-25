@@ -310,6 +310,22 @@ func (s *Store) onEvent(params json.RawMessage) {
 // Called from UI handlers, on the engine goroutine.
 func (s *Store) Select(address string) {
 	s.markShownOwned()
+	// A tab already showing this terminal is the one to focus. Stamping
+	// the address into the focused pane instead shows one terminal in two
+	// tabs, and the shared document then holds it twice.
+	if i, p := s.Layout.FindAddress(address); i >= 0 {
+		s.Layout.Active = i
+		if tab := s.Layout.ActiveTab(); tab != nil {
+			tab.Focus = p.ID
+			if tab.Zoom != "" && tab.Zoom != p.ID {
+				tab.Zoom = ""
+			}
+		}
+		s.Layout.bump()
+		s.syncPanes()
+		s.layoutChanged(nil)
+		return
+	}
 	s.Layout.OpenAddress(address)
 	s.syncPanes()
 	s.layoutChanged(nil)
