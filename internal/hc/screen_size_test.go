@@ -158,28 +158,54 @@ func TestScreenSizeClaimResendsSameSize(t *testing.T) {
 func TestScreenSizeFollow(t *testing.T) {
 	s, rec, timer := newSizeTest(t)
 	s.Open(80, 24)
-	s.Set(100, 30) // pending settle
+	s.Set(100, 30)
+	timer.run()
+	wantSends(t, rec, [2]int{100, 30})
+
+	// Follow records the core-led size and sends nothing.
 	s.Follow(90, 25)
 	timer.run()
-	wantSends(t, rec) // Follow sends nothing and drops the pending change
+	wantSends(t, rec)
 
-	// The next Claim sends the followed size, not the dropped one.
+	// Claim sends the view's own size, not the followed one.
 	s.Claim()
 	timer.run()
-	wantSends(t, rec, [2]int{90, 25})
+	wantSends(t, rec, [2]int{100, 30})
 
-	// A new Set after Follow sends its own size.
-	s.Follow(70, 20)
+	// After Follow, a Set of the view's unchanged box does nothing.
+	s.Follow(90, 25)
+	s.Set(100, 30)
+	if timer.count() != 0 {
+		t.Fatalf("Set of unchanged view after Follow scheduled %d timers, want 0", timer.count())
+	}
+	timer.run()
+	wantSends(t, rec)
+
+	// A Set of a new view size after Follow sends that new size.
 	s.Set(81, 24)
 	timer.run()
 	wantSends(t, rec, [2]int{81, 24})
 
-	// Follow also cancels a pending claim.
+	// Follow still cancels a pending claim; the next Claim sends the view.
 	s.Claim()
 	s.Follow(60, 20)
 	timer.run()
 	wantSends(t, rec)
 	s.Claim()
 	timer.run()
-	wantSends(t, rec, [2]int{60, 20})
+	wantSends(t, rec, [2]int{81, 24})
+}
+
+func TestScreenSizeFollowWithPendingSet(t *testing.T) {
+	s, rec, timer := newSizeTest(t)
+	s.Open(80, 24)
+	s.Set(100, 30) // view updated, settle pending
+	s.Follow(90, 25)
+	timer.run()
+	wantSends(t, rec) // Follow drops the pending change
+
+	// Claim sends the view's own size from the pending Set.
+	s.Claim()
+	timer.run()
+	wantSends(t, rec, [2]int{100, 30})
 }

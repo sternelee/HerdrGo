@@ -25,7 +25,9 @@ type ScreenSize struct {
 	mu       sync.Mutex
 	want     [2]int
 	sent     [2]int
+	view     [2]int
 	haveWant bool
+	haveView bool
 	claim    bool
 	gen      uint64
 }
@@ -46,6 +48,10 @@ func (s *ScreenSize) Open(cols, rows int) {
 	s.mu.Lock()
 	s.gen++
 	s.sent = [2]int{cols, rows}
+	if !s.haveView {
+		s.view = s.sent
+		s.haveView = true
+	}
 	if !s.haveWant {
 		s.want = s.sent
 		s.haveWant = true
@@ -59,7 +65,7 @@ func (s *ScreenSize) Open(cols, rows int) {
 }
 
 // Set records the view's new box. Non-positive sizes are ignored, a size
-// equal to the one already wanted does nothing, and a change sends once
+// equal to the view's existing box does nothing, and a change sends once
 // after ScreenSizeSettle from the last change.
 func (s *ScreenSize) Set(cols, rows int) {
 	if cols <= 0 || rows <= 0 {
@@ -67,10 +73,12 @@ func (s *ScreenSize) Set(cols, rows int) {
 	}
 	target := [2]int{cols, rows}
 	s.mu.Lock()
-	if s.haveWant && s.want == target {
+	if s.haveView && s.view == target {
 		s.mu.Unlock()
 		return
 	}
+	s.view = target
+	s.haveView = true
 	s.want = target
 	s.haveWant = true
 	if s.want == s.sent && !s.claim {
@@ -83,11 +91,16 @@ func (s *ScreenSize) Set(cols, rows int) {
 	fn(ScreenSizeSettle, func() { s.fire(gen) })
 }
 
-// Claim forces the current size to be re-sent once after ScreenSizeSettle,
-// even when it has not changed.
+// Claim forces the view's own size to be sent again once after
+// ScreenSizeSettle, even when it has not changed and even after Follow
+// recorded a size the core leads. With no view size yet it re-sends the
+// current wanted size instead.
 func (s *ScreenSize) Claim() {
 	s.mu.Lock()
-	if !s.haveWant {
+	if s.haveView {
+		s.want = s.view
+		s.haveWant = true
+	} else if !s.haveWant {
 		s.mu.Unlock()
 		return
 	}
@@ -99,7 +112,8 @@ func (s *ScreenSize) Claim() {
 
 // Follow records the size the core's KindSizeControl (leads=false) set.
 // The wanted and sent sizes become that size without sending anything, and
-// any pending timer or claim is dropped.
+// any pending timer or claim is dropped. The view's own box is kept so a
+// later Claim can send it again.
 func (s *ScreenSize) Follow(cols, rows int) {
 	if cols <= 0 || rows <= 0 {
 		return
