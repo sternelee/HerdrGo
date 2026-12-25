@@ -98,30 +98,25 @@ func Root(cx *core.Scope) core.Node {
 	sidebarOpen := core.NewSignal(cx, true)
 	bindShortcuts(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, draft, fontScale)
 
-	var shell core.Node
-	if cx.Env().Window().Width < 700 {
-		// Narrow windows: the sidebar starts expanded as a drawer over the
-		// workspace, not squeezed beside it — a split pane next to a
-		// permanent sidebar would be unusable on a phone. Picking an agent
-		// or the backdrop folds it; the header's toggle reopens it.
-		shell = phoneShell(cx, store, theme, draft, fontScale, settingsOpen, paletteOpen, sidebarOpen)
-	} else {
-		shell = ui.SidebarShell{
-			Sidebar: []core.Node{agentsSidebar(cx, store, func() {})},
-			Open:    sidebarOpen.Get,
-			OnOpenChange: func(open bool) {
-				sidebarOpen.Set(open)
-			},
-			ToggleLabel: "Machines and agents",
-			// The shell's header is one fixed-height row; the tab strip lives
-			// at the top of the content instead of doubling that row.
-			Header: []core.Node{
-				headerRow(cx, store, draft, settingsOpen, paletteOpen, sidebarOpen),
-			},
-			Content: []core.Node{
-				contentArea(cx, store, theme, draft, fontScale),
-			},
-		}
+	shell := ui.SidebarShell{
+		Sidebar: []core.Node{agentsSidebar(cx, store, func() {
+			if cx.Env().Window().Width < 700 {
+				sidebarOpen.Set(false)
+			}
+		})},
+		Open: sidebarOpen.Get,
+		OnOpenChange: func(open bool) {
+			sidebarOpen.Set(open)
+		},
+		ToggleLabel: "Machines and agents",
+		// The shell's header is one fixed-height row; the tab strip lives
+		// at the top of the content instead of doubling that row.
+		Header: []core.Node{
+			headerRow(cx, store, draft, settingsOpen, paletteOpen, sidebarOpen),
+		},
+		Content: []core.Node{
+			contentArea(cx, store, theme, draft, fontScale),
+		},
 	}
 	return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
 		shell,
@@ -199,59 +194,6 @@ func machineSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], ta
 			}),
 		},
 	}
-}
-
-// phoneShell is the narrow-window layout: the workspace with its own
-// header (sidebar toggle, title, commands) and the herd as a drawer over
-// it, expanded by default.
-func phoneShell(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], fontScale *core.Signal[float32], settingsOpen, paletteOpen, sidebarOpen *core.Signal[bool]) core.Node {
-	c := ui.ColorsOf(cx)
-	main := core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
-		core.View{Style: core.Style{Height: core.Pt(48), Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, Padding: core.Symmetric(0, 8), Background: c.Background()}, Children: []core.Node{
-			ui.Button{Icon: lucide.PanelLeft, Label: "Machines and agents", Variant: ui.ButtonGhost, Size: ui.SizeSmall,
-				Side: 30, IconSize: 16, TestID: "sidebar-toggle", OnPress: func() { sidebarOpen.Set(!sidebarOpen.Get()) }},
-			core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0)}, Children: []core.Node{
-				headerRow(cx, store, draft, settingsOpen, paletteOpen, sidebarOpen),
-			}},
-		}},
-		core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)}, Children: []core.Node{
-			contentArea(cx, store, theme, draft, fontScale),
-		}},
-	}}
-	return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
-		main,
-		core.Dynamic(func(cx *core.Scope) core.Node {
-			if !sidebarOpen.Get() {
-				return core.View{}
-			}
-			return core.View{
-				Style:  core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0)},
-				TestID: "sidebar-drawer",
-				Children: []core.Node{
-					// The backdrop folds the drawer on a tap.
-					core.View{
-						Style:   core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0), Background: core.RGBA(0x000000, 0.35)},
-						TestID:  "sidebar-backdrop",
-						OnPress: func(core.PressEvent) { sidebarOpen.Set(false) },
-					},
-					core.View{
-						Style: core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Bottom: core.Pt(0), Width: core.Pct(84),
-							Background: c.Background(), BorderWidth: 1, BorderColor: c.Border(), PaddingEnv: core.EnvEdges{Top: core.EnvSafeArea}},
-						Children: []core.Node{
-							core.View{Style: core.Style{Height: core.Pt(40), Direction: core.Row, AlignItems: core.AlignCenter, Padding: core.Symmetric(0, 10)}, Children: []core.Node{
-								core.Text{Content: "Machines and agents", Style: core.Style{FontSize: 14, FontWeight: core.FontWeightSemibold, Color: c.Text(), FlexGrow: 1}},
-								ui.Button{Icon: lucide.X, Label: "Close sidebar", Variant: ui.ButtonGhost, Size: ui.SizeSmall, Side: 26, IconSize: 14,
-									TestID: "sidebar-close", OnPress: func() { sidebarOpen.Set(false) }},
-							}},
-							core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)}, Children: []core.Node{
-								agentsSidebar(cx, store, func() { sidebarOpen.Set(false) }),
-							}},
-						},
-					},
-				},
-			}
-		}),
-	}}
 }
 
 // contentArea is the tab strip over the active tab's split tree, both

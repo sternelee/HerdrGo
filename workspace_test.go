@@ -48,6 +48,14 @@ func TestSplitPanes(t *testing.T) {
 	}
 	// The focused pane is t2 (grid); split down has no free demo terminal
 	// left after t2? t3 is free, so it gets t3.
+	// On a phone the open sidebar leaves little room for two panes; fold
+	// it, as a user would, then split the focused pane down.
+	if app.Exists("id:sidebar-toggle") {
+		app.Press("id:sidebar-toggle")
+	} else {
+		app.Press("role:button Machines and agents")
+	}
+	app.Settle()
 	app.Press("id:pane-t2")
 	app.Press("id:split-down")
 	app.Settle()
@@ -362,34 +370,5 @@ func TestLayoutPreset(t *testing.T) {
 	app.Settle()
 	if app.Exists("id:pane-t2") {
 		t.Fatal("single preset left an extra pane")
-	}
-}
-
-// On a phone the sidebar starts expanded as a drawer; picking an agent
-// folds it, the header toggle opens it again, and the backdrop closes it.
-func TestPhoneSidebarDrawer(t *testing.T) {
-	app := startDemo(t)
-	if !app.Exists("id:sidebar-drawer") || !app.Exists("id:agent-t1") {
-		t.Fatal("the sidebar did not start expanded")
-	}
-	// The workspace is still usable beneath the drawer.
-	app.Press("id:agent-t2")
-	app.Settle()
-	if app.Exists("id:sidebar-drawer") {
-		t.Fatal("picking an agent did not fold the drawer")
-	}
-	if !app.Exists("id:grid") {
-		t.Fatal("the agent did not open")
-	}
-	// The toggle opens the drawer again; the backdrop closes it.
-	app.Press("id:sidebar-toggle")
-	app.Settle()
-	if !app.Exists("id:sidebar-drawer") {
-		t.Fatal("the toggle did not reopen the drawer")
-	}
-	app.Press("id:sidebar-backdrop")
-	app.Settle()
-	if app.Exists("id:sidebar-drawer") {
-		t.Fatal("the backdrop did not close the drawer")
 	}
 }
