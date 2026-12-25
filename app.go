@@ -201,6 +201,7 @@ func machineSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], ta
 // row, so the strip lives at the top of the content instead of doubling it.
 func contentArea(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], scale *core.Signal[float32]) core.Node {
 	return core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)}, Children: []core.Node{
+		noticeBar(cx, store),
 		core.Dynamic(func(cx *core.Scope) core.Node {
 			store.Layout.Version.Get()
 			return tabStrip(cx, store)
@@ -211,6 +212,28 @@ func contentArea(cx *core.Scope, store *herd.Store, theme *core.Signal[string], 
 				Children: []core.Node{workspaceView(cx, store, theme, draft, scale)}}
 		}),
 	}}
+}
+
+// noticeBar shows the store's last error (such as a failed terminal.run)
+// as a one-line hint over the workspace.
+func noticeBar(cx *core.Scope, store *herd.Store) core.Node {
+	return core.Dynamic(func(cx *core.Scope) core.Node {
+		msg := store.Notice.Get()
+		if msg == "" {
+			return core.View{}
+		}
+		c := ui.ColorsOf(cx)
+		col := statusColorOf(cx, "blocked")
+		return core.View{
+			Style:  core.Style{Padding: core.Symmetric(5, 10), Background: c.Inset(), BorderWidth: 1, BorderColor: col},
+			TestID: "notice",
+			Children: []core.Node{core.Text{
+				ContentFunc: func() string { return store.Notice.Get() },
+				Style:       core.Style{FontSize: 12.5, Color: col},
+				MaxLines:    1,
+			}},
+		}
+	})
 }
 
 // headerRow names the open agent and holds the window's commands.

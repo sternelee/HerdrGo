@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -64,6 +65,9 @@ type Store struct {
 	SeenRev *core.Signal[int]
 	// Infos is what the pane readers say of each agent, by address.
 	infos *core.Signal[map[string]PaneInfo]
+	// Notice is the last user-visible error, such as a failed terminal.run
+	// ("" when there is none).
+	Notice *core.Signal[string]
 
 	client *hc.Client
 	// atts are the live attaches by terminal address.
@@ -138,6 +142,7 @@ func NewStore(cx *core.Scope) *Store {
 		Peek:        core.NewSignal(cx, ""),
 		SeenRev:     core.NewSignal(cx, 0),
 		infos:       core.NewSignalFunc(cx, map[string]PaneInfo{}, infosEqual),
+		Notice:      core.NewSignal(cx, ""),
 		seen:        map[string]string{},
 		owned:       map[string]bool{},
 		ownedPanes:  map[string]bool{},
@@ -888,19 +893,47 @@ func (s *Store) NewAgent(name, cwd string) {
 	if paneID != "" {
 		s.ownedPanes[paneID] = true
 	}
-	params := map[string]any{"name": name, "labels": launchLabels(tabID, paneID)}
+	params := map[string]any{"labels": launchLabels(tabID, paneID)}
 	if cwd != "" {
 		params["cwd"] = cwd
 	}
-	c.CallFunc("terminal.run", params, func(result json.RawMessage, errText string) {
-		if errText != "" {
-			s.mu.Lock()
-			s.pendingPane, s.pendingOpen = "", false
-			s.mu.Unlock()
+	c.CallFuncKind("terminal.run", params, func(result json.RawMessage, errText, kind string) {
+		if errText != "" || kind != "" {
+			s.launchFailed(errText, kind)
 			return
 		}
+		s.post(func() {
+			if s.Notice.Get() != "" {
+				s.Notice.Set("")
+			}
+		})
 		// The new terminal's address comes with the list refresh.
 		s.Refresh()
+	})
+}
+
+// launchFailed clears the pending adoption and shows why terminal.run
+// failed (the core's kind, such as name_taken, included).
+func (s *Store) launchFailed(errText, kind string) {
+	msg := strings.TrimSpace(errText)
+	if kind != "" && !strings.Contains(msg, kind) {
+		if msg == "" {
+			msg = kind
+		} else {
+			msg += " (" + kind + ")"
+		}
+	}
+	if msg == "" {
+		msg = "terminal.run failed"
+	}
+	if !strings.HasPrefix(msg, "Could not start terminal:") {
+		msg = "Could not start terminal: " + msg
+	}
+	s.post(func() {
+		s.mu.Lock()
+		s.pendingPane, s.pendingOpen = "", false
+		s.mu.Unlock()
+		s.Notice.Set(msg)
 	})
 }
 
@@ -923,17 +956,20 @@ func (s *Store) spawnShell(paneID string) {
 	if target != "" {
 		s.ownedPanes[target] = true
 	}
-	params := map[string]any{"name": "shell", "labels": launchLabels(tabID, target)}
+	params := map[string]any{"labels": launchLabels(tabID, target)}
 	if cwd != "" {
 		params["cwd"] = cwd
 	}
-	c.CallFunc("terminal.run", params, func(result json.RawMessage, errText string) {
-		if errText != "" {
-			s.mu.Lock()
-			s.pendingPane, s.pendingOpen = "", false
-			s.mu.Unlock()
+	c.CallFuncKind("terminal.run", params, func(result json.RawMessage, errText, kind string) {
+		if errText != "" || kind != "" {
+			s.launchFailed(errText, kind)
 			return
 		}
+		s.post(func() {
+			if s.Notice.Get() != "" {
+				s.Notice.Set("")
+			}
+		})
 		s.Refresh()
 	})
 }

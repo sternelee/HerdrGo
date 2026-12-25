@@ -2,6 +2,7 @@ package herd
 
 import (
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -46,6 +47,9 @@ func TestRunLabelsPlaceTerminal(t *testing.T) {
 	fc.waitFor(t, "terminal.run", func() bool { return len(fc.called("terminal.run", "")) == 1 })
 	calls := fc.called("terminal.run", "")
 	p := decodeParams(t, calls[0])
+	if _, hasName := p["name"]; hasName {
+		t.Fatalf("terminal.run sent a fixed name: %s", calls[0])
+	}
 	labels, _ := p["labels"].(map[string]any)
 	if labels == nil {
 		t.Fatalf("terminal.run labels missing: %s", calls[0])
@@ -63,6 +67,9 @@ func TestRunLabelsPlaceTerminal(t *testing.T) {
 	fc.waitFor(t, "second terminal.run", func() bool { return len(fc.called("terminal.run", "")) == 2 })
 	calls = fc.called("terminal.run", "")
 	p = decodeParams(t, calls[1])
+	if _, hasName := p["name"]; hasName {
+		t.Fatalf("spawnShell sent a fixed name: %s", calls[1])
+	}
 	labels, _ = p["labels"].(map[string]any)
 	if labels[labelHerdrSpace] != HerdrSpaceID || labels[labelHerdrTab] == "" || labels[labelHerdrTab] == tabID {
 		t.Fatalf("new tab run labels = %v, want a fresh tab id", labels)
@@ -390,4 +397,50 @@ func TestReadsHerdrAppLayoutAndLabeledTerminals(t *testing.T) {
 	if got := fc.called("terminal.label", "ext1"); len(got) != 0 {
 		t.Fatalf("external terminal ext1 was relabeled: %s", got)
 	}
+}
+
+// A name_taken failure from terminal.run is not swallowed: the params omit
+// the fixed "shell" name, the pending launch is cleared, and the error
+// (including the core's kind) is visible in Notice.
+func TestLaunchErrorIsVisible(t *testing.T) {
+	fc := newStoreFakeCore(t)
+	fc.hook = func(method string, params json.RawMessage) (any, map[string]any, bool) {
+		if method == "terminal.run" {
+			return nil, map[string]any{
+				"code": -32000, "message": "name already taken",
+				"data": map[string]any{"kind": "name_taken"},
+			}, true
+		}
+		return nil, nil, false
+	}
+	st, eng, _ := testStoreWithFakeCore(t, fc)
+	eng.do(func() { st.NewAgent("shell", "/tmp/work") })
+	fc.waitFor(t, "terminal.run", func() bool { return len(fc.called("terminal.run", "")) == 1 })
+	waitEngine(t, eng, "launch error notice", func() bool {
+		return afValue(eng, func() bool { return st.Notice.Get() != "" })
+	})
+	p := decodeParams(t, fc.called("terminal.run", "")[0])
+	if _, hasName := p["name"]; hasName {
+		t.Fatalf("NewAgent sent a name: %v", p)
+	}
+	notice := afValue(eng, func() string { return st.Notice.Get() })
+	if !strings.Contains(notice, "name_taken") {
+		t.Fatalf("notice = %q, want name_taken visible", notice)
+	}
+	if pending := afValue(eng, func() bool { return st.pendingPane != "" || st.pendingOpen }); pending {
+		t.Fatal("failed launch left pending adoption armed")
+	}
+
+	// NewTab's spawnShell path omits the name too and reports failure.
+	eng.do(func() { st.NewTab() })
+	fc.waitFor(t, "second terminal.run", func() bool { return len(fc.called("terminal.run", "")) == 2 })
+	p = decodeParams(t, fc.called("terminal.run", "")[1])
+	if _, hasName := p["name"]; hasName {
+		t.Fatalf("spawnShell sent a name: %v", p)
+	}
+	waitEngine(t, eng, "second launch error", func() bool {
+		return afValue(eng, func() bool {
+			return strings.Contains(st.Notice.Get(), "name_taken") && st.pendingPane == ""
+		})
+	})
 }
