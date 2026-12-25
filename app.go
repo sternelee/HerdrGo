@@ -15,6 +15,8 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
+
+	"sternelee/herdr-go/internal/relay"
 )
 
 // clampLook keeps a Look multiplier in range; zero or out-of-range values
@@ -105,7 +107,14 @@ func Root(cx *core.Scope) core.Node {
 	// switch turned on.
 	relayURL := core.NewSignal(cx, strings.TrimSpace(saved.RelayURL))
 	relayOn := core.NewSignal(cx, saved.RelayOn && strings.TrimSpace(saved.RelayURL) != "")
+	// relayLink is what a phone opens to reach this herd, shown in Settings
+	// once relay sync is on.
+	relayLink := core.NewSignal(cx, "")
 	if relayOn.Get() {
+		if p, err := relay.Load(); err == nil {
+			p.Relay = strings.TrimSpace(relayURL.Get())
+			relayLink.Set(relay.Link(p))
+		}
 		go startRemote(relayURL.Get())
 	}
 	draft := core.NewSignal(cx, "")
@@ -193,7 +202,7 @@ func Root(cx *core.Scope) core.Node {
 	return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
 		shell,
 		peekOverlay(cx, store, theme, look),
-		settingsSheet(cx, theme, settingsOpen, termScale, chatScale, lineMul, cellMul, termFont, chatFont, relayURL, relayOn),
+		settingsSheet(cx, theme, settingsOpen, termScale, chatScale, lineMul, cellMul, termFont, chatFont, relayURL, relayOn, relayLink),
 		renameSheet(cx, store, renameOpen, renameDraft),
 		machineSheet(cx, store, addMachineOpen, machineTarget, machineName),
 		palette(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, termScale, addMachineOpen),
@@ -987,7 +996,7 @@ func renameSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], dra
 func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal[bool],
 	termScale, chatScale, lineMul, cellMul *core.Signal[float32],
 	termFont, chatFont *core.Signal[string],
-	relayURL *core.Signal[string], relayOn *core.Signal[bool]) core.Node {
+	relayURL *core.Signal[string], relayOn *core.Signal[bool], relayLink *core.Signal[string]) core.Node {
 	opts := make([]ui.Option[string], 0, len(uiThemeNames()))
 	for _, name := range uiThemeNames() {
 		opts = append(opts, ui.Option[string]{Value: name, Label: name})
@@ -1063,12 +1072,7 @@ func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal
 				OnChange: func(v string) {
 					relayURL.Set(v)
 					if relayOn.Get() {
-						if strings.TrimSpace(v) == "" {
-							relayOn.Set(false)
-							stopRemote()
-						} else {
-							go startRemote(v)
-						}
+						setRelay(relayURL, relayOn, relayLink, strings.TrimSpace(v) != "")
 					}
 				},
 				TestID: "relay-url",
@@ -1077,7 +1081,7 @@ func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal
 				ui.ToggleButton{
 					Text: "Relay sync", Label: "Enable relay sync",
 					On:       func() bool { return relayOn.Get() },
-					OnChange: func(on bool) { setRelay(relayURL, relayOn, on) },
+					OnChange: func(on bool) { setRelay(relayURL, relayOn, relayLink, on) },
 					TestID:   "relay-toggle",
 				},
 				core.Text{
@@ -1093,6 +1097,17 @@ func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal
 					Style:  core.Style{FontSize: 12, Color: c.Muted()},
 					TestID: "relay-state",
 				},
+			}),
+			core.Dynamic(func(cx *core.Scope) core.Node {
+				link := relayLink.Get()
+				if link == "" {
+					return core.View{Style: core.Style{Height: core.Pt(0)}}
+				}
+				return core.View{Style: core.Style{Gap: 4}, Children: []core.Node{
+					core.Text{Content: "Mobile connect link", Style: core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+					core.Text{Content: link, Style: core.Style{FontSize: 12, Color: c.Text()}, TestID: "relay-link"},
+					core.Text{Content: "Open this on the phone's HerdrGo to reach this herd.", Style: core.Style{FontSize: 11, Color: c.Muted()}},
+				}}
 			}),
 		},
 	}

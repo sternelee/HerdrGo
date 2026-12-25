@@ -45,6 +45,9 @@ func Link(p Pairing) string {
 
 // Store keeps the pairing at <support>/herdrgo/relay.json, mode 0600.
 func Store() string {
+	if d := os.Getenv("HERDR_CONFIG_DIR"); d != "" {
+		return filepath.Join(d, "relay.json")
+	}
 	support, err := os.UserConfigDir()
 	if err != nil {
 		return ""

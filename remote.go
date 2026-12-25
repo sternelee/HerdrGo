@@ -89,17 +89,26 @@ func stopRemote() {
 
 // setRelay turns relay sync on or off. Turning it on needs a server
 // address: without one the toggle stays off.
-func setRelay(url *core.Signal[string], on *core.Signal[bool], want bool) {
+func setRelay(url *core.Signal[string], on *core.Signal[bool], link *core.Signal[string], want bool) {
 	if want && strings.TrimSpace(url.Get()) == "" {
 		on.Set(false)
+		link.Set("")
 		return
 	}
 	on.Set(want)
-	if want {
-		go startRemote(url.Get())
-	} else {
+	if !want {
 		stopRemote()
+		link.Set("")
+		return
 	}
+	u := strings.TrimSpace(url.Get())
+	url.Set(u)
+	if p, err := relay.Load(); err == nil {
+		p.Relay = u
+		_ = relay.Save(p)
+		link.Set(relay.Link(p))
+	}
+	go startRemote(u)
 }
 
 func lanEndpoint() string {
