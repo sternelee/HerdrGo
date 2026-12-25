@@ -178,12 +178,15 @@ func (s *Store) GridSize(address string, width, height, cellW, cellH float32) {
 	if rows < 5 {
 		rows = 5
 	}
-	att := s.atts[address]
-	if att == nil {
-		return
-	}
 	if s.sizes == nil {
 		s.sizes = map[string][2]int{}
+	}
+	att := s.atts[address]
+	if att == nil {
+		// The pane measured its box: attach at that size from the start.
+		s.sizes[address] = [2]int{cols, rows}
+		s.startAttach(address)
+		return
 	}
 	if s.sizes[address] == [2]int{cols, rows} {
 		return
@@ -219,6 +222,15 @@ func (s *Store) GridInput(address, key string, mods term.Mods) {
 	if b := term.KeyBytes(key, mods, app); len(b) > 0 {
 		stream.Write(ch, b)
 	}
+}
+
+// GridTextInput sends typed text to an attached program as the UTF-8
+// bytes a terminal writes (works for any keyboard layout and IME output).
+func (s *Store) GridTextInput(address, text string) {
+	if text == "" {
+		return
+	}
+	s.GridWrite(address, []byte(text))
 }
 
 // GridWrite sends raw bytes to an attached program: mouse and focus
@@ -339,14 +351,19 @@ func (s *Store) detachNow(address string) {
 }
 
 // startAttach dials a framed connection and attaches the terminal. Runs
-// on the engine goroutine.
+// on the engine goroutine. Until the pane's first OnLayout measured its
+// box, no attach is made: attaching at a guessed size makes a full-screen
+// program paint at that size and repaint on the resize, leaving rows the
+// redraw did not touch behind.
 func (s *Store) startAttach(address string) {
 	if s.atts == nil {
 		s.atts = map[string]*attachState{}
 	}
-	cols, rows := 100, 30
-	if sz, ok := s.sizes[address]; ok {
-		cols, rows = sz[0], sz[1]
+	sz, known := s.sizes[address]
+	cols, rows := sz[0], sz[1]
+	if !known {
+		// No box yet: GridSize will start the attach once it has one.
+		return
 	}
 	screen := term.NewScreen(cols, rows)
 	att := &attachState{

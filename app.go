@@ -269,7 +269,11 @@ func bindShortcuts(cx *core.Scope, store *herd.Store, theme *core.Signal[string]
 	for action, fn := range table {
 		fn := fn
 		if key := boundKey(action); key != "" {
-			cx.OnKey(key, fn)
+			// App-wide shortcuts must fire even while a text field (the
+			// terminal's hidden input, the composer, a rename field) has
+			// the focus: KeyAuto would leave Ctrl+Tab and friends to the
+			// field's own editing keys.
+			cx.OnKeyWith(key, core.KeyOptions{When: core.KeyAlways, OverModals: true}, fn)
 		}
 	}
 }

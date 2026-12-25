@@ -432,7 +432,15 @@ func (s *Store) ApplyLayoutPreset(preset string) {
 
 // SetActiveTab switches tabs and re-syncs.
 func (s *Store) SetActiveTab(i int) {
+	// Tabs report their index when the tree was built; switching after a
+	// close or move must clamp to the tab that exists now, and a repeat
+	// switch to the same tab still re-syncs attaches.
 	s.Layout.SetActive(i)
+	if len(s.Layout.Tabs) > 0 {
+		if i < 0 || i >= len(s.Layout.Tabs) {
+			return
+		}
+	}
 	s.syncPanes()
 }
 

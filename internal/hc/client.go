@@ -287,15 +287,18 @@ func (c *Client) dispatchConn(conn *conn, line []byte, callsSide bool) {
 		}
 		return
 	}
+	if callsSide && entry.method == "hello" && c.state != StateReady {
+		// hello's reply makes us ready before the Result callback runs:
+		// it starts the first calls (terminal.list), which need a ready
+		// state and a live connection.
+		c.setStateLocked(StateReady, "")
+	}
 	if entry.fn != nil {
 		entry.fn(msg.Result, "")
 		return
 	}
 	if c.handler.Result != nil {
 		c.handler.Result(entry.method, msg.Result, "")
-	}
-	if callsSide && entry.method == "hello" && c.state != StateReady {
-		c.setStateLocked(StateReady, "")
 	}
 }
 

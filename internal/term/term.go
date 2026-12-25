@@ -289,6 +289,9 @@ type Screen struct {
 	MouseUrxvt     bool
 	MouseX10       bool
 	FocusReporting bool
+	// SyncUpdates is ?2026: the program brackets a redraw in BSU/ESU so
+	// the view can repaint once, not per intermediate frame.
+	SyncUpdates bool
 
 	replies []byte
 }
@@ -368,6 +371,10 @@ func (s *Screen) Resize(cols, rows int) {
 	s.lines = lines
 	s.Cols, s.Rows = cols, rows
 	s.scrollTop, s.scrollBottom = 0, rows-1
+	// The kept rows were captured at another width; keeping them shows
+	// stale wrapped text above a redraw. xterm reflows; we drop them and
+	// let the program's own redraw rebuild the screen.
+	s.Scrollback = nil
 	s.resetTabs()
 	s.cursorClamp()
 	s.pendingWrap = false
@@ -447,8 +454,10 @@ func (s *Screen) put(r rune) {
 		w = 2
 	}
 	if s.pendingWrap {
-		s.CursorX = 0
-		s.lineFeed()
+		if s.AutoWrap {
+			s.CursorX = 0
+			s.lineFeed()
+		}
 		s.pendingWrap = false
 	}
 	if w == 2 && s.CursorX == s.Cols-1 {
@@ -633,7 +642,11 @@ func (p *Parser) Feed(data []byte) {
 		case stEsc:
 			p.esc(b)
 		case stCSI:
-			if b >= 0x40 && b <= 0x7e {
+			if b == 0x18 || b == 0x1a {
+				// CAN/SUB abort the sequence.
+				p.state = stGround
+				p.csi = p.csi[:0]
+			} else if b >= 0x40 && b <= 0x7e {
 				p.csi = append(p.csi, b)
 				p.csiDispatch()
 				p.state = stGround
@@ -646,6 +659,11 @@ func (p *Parser) Feed(data []byte) {
 				p.ground(b)
 			}
 		case stOSC:
+			if b == 0x18 || b == 0x1a {
+				p.state = stGround
+				p.osc = p.osc[:0]
+				continue
+			}
 			p.osc = append(p.osc, b)
 			if b == 0x07 {
 				p.oscDispatch()
@@ -1062,11 +1080,16 @@ func (p *Parser) csiDispatch() {
 			} else {
 				s.CursorX, s.CursorY = 0, 0
 			}
+			s.pendingWrap = false
 		}
 	case 's':
 		s.saveCursor()
 	case 'u':
-		s.restoreCursor()
+		if priv == 0 {
+			s.restoreCursor()
+		}
+		// CSI = ... u (kitty keyboard protocol) and CSI ? u are queries
+		// the emulator does not answer; nothing to restore.
 	case 'm':
 		s.sgr(ps)
 	case 'h':
@@ -1093,7 +1116,14 @@ func (p *Parser) csiDispatch() {
 		}
 	}
 	s.cursorClamp()
-	s.pendingWrap = false
+	// xterm wraps on the next printable character when the cursor rests
+	// past the last column. Only cursor movements and CR/LF clear that
+	// pending state; an SGR, a scroll or an erase at the same position
+	// must keep it, or a redraw lands one row off (duplicated lines).
+	switch final {
+	case 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'f', '`', 'd', 'a', 'e', 'b':
+		s.pendingWrap = false
+	}
 }
 
 func (s *Screen) setCursorStyle(n int) {
@@ -1261,6 +1291,8 @@ func (s *Screen) setModes(priv byte, ps []param, on bool) {
 				s.MouseUrxvt = on
 			case 1004:
 				s.FocusReporting = on
+			case 2026:
+				s.SyncUpdates = on
 			case 1049, 1047, 47:
 				if on && !s.Alt {
 					s.mainLines, s.mainX, s.mainY = s.lines, s.CursorX, s.CursorY

@@ -204,9 +204,7 @@ func TestClientHelloAndList(t *testing.T) {
 		t.Fatal("the reply never came")
 	}
 
-	if rec.lastState() != StateReady {
-		t.Fatalf("state %v, want ready", rec.lastState())
-	}
+	waitReady(t, rec)
 	replies := rec.resultOf("terminal.list")
 	if len(replies) != 1 {
 		t.Fatalf("got %d terminal.list replies, want 1", len(replies))

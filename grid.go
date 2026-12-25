@@ -57,6 +57,25 @@ func lookMul(sig *core.Signal[float32]) float32 {
 	return 1
 }
 
+// isPrintableKey reports whether a key types a character the hidden text
+// field will commit: letters, digits, symbols and space, with no Control,
+// Alt or Command held (those are terminal control sequences or the app's
+// own shortcuts).
+func isPrintableKey(e core.KeyEvent) bool {
+	if e.Modifiers.Control || e.Modifiers.Alt || e.Modifiers.Platform {
+		return false
+	}
+	switch e.Key {
+	case "enter", "return", "backspace", "tab", "escape", "space",
+		"left", "right", "up", "down", "home", "end", "pageup", "pagedown",
+		"delete", "insert", "shift", "ctrl", "alt", "meta", "capslock",
+		"f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12":
+		return false
+	}
+	// A letter, digit, punctuation or symbol key (a single character).
+	return len(e.Key) == 1
+}
+
 // modsMask is the xterm mouse modifier mask: shift 4, alt 8, ctrl 16.
 func modsMask(m core.Modifiers) int {
 	mask := 0
@@ -95,6 +114,10 @@ type gridState struct {
 	mouseDown bool
 	mouseBtn  int
 	mouseLast cellPos
+
+	// The hidden text field that commits typed text (any layout, IME).
+	input    *core.Ref
+	inputSig *core.Signal[string]
 }
 
 var gridStates = map[string]*gridState{}
@@ -108,6 +131,8 @@ func paneState(cx *core.Scope, address string) *gridState {
 		selStart: core.NewSignal(cx, cellPos{}),
 		selEnd:   core.NewSignal(cx, cellPos{}),
 		ref:      &core.Ref{},
+		input:    &core.Ref{},
+		inputSig: core.NewSignal(cx, ""),
 	}
 	gridStates[address] = st
 	return st
@@ -177,7 +202,9 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 		Ref:       ref,
 		Focusable: func() bool { return true },
 		OnLayout: func(b core.Bounds) {
-			if !ref.HoldsFocus() {
+			if st.input != nil {
+				st.input.Focus()
+			} else if !ref.HoldsFocus() {
 				ref.Focus()
 			}
 			cw, ch, _, _ := gridMetrics(scaleNow())
@@ -251,11 +278,24 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 				selStart.Set(cellPos{})
 				selEnd.Set(cellPos{})
 			}
+			// Printable characters are committed by the hidden text field
+			// (OnChange) with the real text: the keyboard layout, Shift,
+			// dead keys and IMEs are all handled by the platform, not by
+			// guessing from the key's name here.
+			if isPrintableKey(e) {
+				return true
+			}
 			store.GridInput(address, e.Key, mods)
 			scrollToBottom()
 			return true
 		},
-		OnPress: func(core.PressEvent) { ref.Focus() },
+		OnPress: func(core.PressEvent) {
+			if st.input != nil {
+				st.input.Focus()
+			} else {
+				ref.Focus()
+			}
+		},
 		OnFocus: func() {
 			if scr := store.GridScreen(address); scr != nil && scr.FocusReporting {
 				store.GridWrite(address, []byte("\x1b[I"))
@@ -301,6 +341,28 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 			}
 		},
 		Children: []core.Node{
+			// The hidden text field: it takes the keyboard focus so the
+			// platform delivers the text the user actually typed (letters,
+			// shifted symbols, dead keys, IME compositions). OnChange sends
+			// the committed text as UTF-8 bytes to the program and clears
+			// itself, keeping the field empty.
+			ui.Input{
+				Ref:    st.input,
+				Value:  st.inputSig.Get,
+				Label:  "Terminal input",
+				TestID: "grid-input",
+				Style:  core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Width: core.Pt(1), Height: core.Pt(1), Opacity: core.Alpha(0.01)},
+				OnChange: func(v string) {
+					if v != "" {
+						store.GridTextInput(address, v)
+						st.inputSig.Set("")
+						scrollToBottom()
+					}
+				},
+				OnSubmit: func(string) {
+					store.GridWrite(address, []byte("\r"))
+				},
+			},
 			// A status strip when the attach is down or coming up.
 			core.Dynamic(func(cx *core.Scope) core.Node {
 				status := store.GridStatus(address)
