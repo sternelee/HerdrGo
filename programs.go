@@ -21,6 +21,8 @@ type program struct {
 	TileBg, TileFg uint32
 	// Shell is a shell at its prompt.
 	Shell bool
+	// Agent is a coding agent rather than a utility program or a shell.
+	Agent bool
 }
 
 var shellTile = program{Name: "Shell", Glyph: lucide.SquareTerminal, Shell: true, TileBg: 0x1d2420, TileFg: 0x5fd38d}
@@ -73,13 +75,13 @@ var tileColors = map[string][2]uint32{
 }
 
 var programs = map[string]program{
-	"claude":   {Name: "Claude Code", Glyph: lucide.Bot},
-	"codex":    {Name: "Codex", Glyph: lucide.Bot},
-	"pi":       {Name: "Pi", Glyph: lucide.Bot},
-	"gemini":   {Name: "Gemini", Glyph: lucide.Bot},
-	"opencode": {Name: "opencode", Glyph: lucide.Bot},
-	"aider":    {Name: "Aider", Glyph: lucide.Bot},
-	"amp":      {Name: "Amp", Glyph: lucide.Bot},
+	"claude":   {Name: "Claude Code", Glyph: lucide.Bot, Agent: true},
+	"codex":    {Name: "Codex", Glyph: lucide.Bot, Agent: true},
+	"pi":       {Name: "Pi", Glyph: lucide.Bot, Agent: true},
+	"gemini":   {Name: "Gemini", Glyph: lucide.Bot, Agent: true},
+	"opencode": {Name: "opencode", Glyph: lucide.Bot, Agent: true},
+	"aider":    {Name: "Aider", Glyph: lucide.Bot, Agent: true},
+	"amp":      {Name: "Amp", Glyph: lucide.Bot, Agent: true},
 
 	"node":      {Name: "Node", Glyph: lucide.Code},
 	"bun":       {Name: "Bun", Glyph: lucide.Code},

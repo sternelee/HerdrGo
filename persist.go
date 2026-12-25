@@ -7,6 +7,8 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"time"
@@ -40,12 +42,18 @@ func persistOn() bool {
 	return configDir() != ""
 }
 
-// lookSettings are the persisted Look preferences.
+// lookSettings are the persisted Look preferences. Scale is the older
+// shared text size; loadSettings migrates it to TerminalScale.
 type lookSettings struct {
-	Theme      string  `json:"theme,omitempty"`
-	Scale      float32 `json:"scale,omitempty"`
-	LineHeight float32 `json:"line_height,omitempty"`
-	CellWidth  float32 `json:"cell_width,omitempty"`
+	Theme         string  `json:"theme,omitempty"`
+	Scale         float32 `json:"scale,omitempty"`
+	TerminalScale float32 `json:"terminal_scale,omitempty"`
+	ChatScale     float32 `json:"chat_scale,omitempty"`
+	LineHeight    float32 `json:"line_height,omitempty"`
+	CellWidth     float32 `json:"cell_width,omitempty"`
+	TerminalFont  *string `json:"terminal_font,omitempty"`
+	ChatFont      *string `json:"chat_font,omitempty"`
+	SidebarMode   string  `json:"sidebar_mode,omitempty"`
 }
 
 func loadSettings() lookSettings {
@@ -58,6 +66,10 @@ func loadSettings() lookSettings {
 		return s
 	}
 	_ = json.Unmarshal(b, &s)
+	if s.TerminalScale == 0 && s.Scale > 0 {
+		s.TerminalScale = s.Scale
+	}
+	s.Scale = 0
 	return s
 }
 
@@ -279,7 +291,9 @@ func itoaSafe(n int) string {
 
 // persistWorkspace watches the layout and Look settings: the layout saves
 // throttled (600 ms after a change), settings on change.
-func persistWorkspace(cx *core.Scope, store *herd.Store, theme *core.Signal[string], scale, lineH, cellW *core.Signal[float32]) {
+func persistWorkspace(cx *core.Scope, store *herd.Store, theme *core.Signal[string],
+	termScale, chatScale, lineH, cellW *core.Signal[float32],
+	termFont, chatFont *core.Signal[string], sidebarMode *core.Signal[string]) {
 	if !persistOn() {
 		return
 	}
@@ -300,8 +314,22 @@ func persistWorkspace(cx *core.Scope, store *herd.Store, theme *core.Signal[stri
 		})
 	})
 	core.Watch(cx, func() int {
-		return int(theme.Get()[0]) + int(scale.Get()*100) + int(lineH.Get()*100) + int(cellW.Get()*100)
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(fmt.Sprintf("%s|%g|%g|%g|%g|%s|%s|%s",
+			theme.Get(), termScale.Get(), chatScale.Get(), lineH.Get(), cellW.Get(),
+			termFont.Get(), chatFont.Get(), sidebarMode.Get())))
+		return int(h.Sum32())
 	}, func(int) {
-		saveSettings(lookSettings{Theme: theme.Get(), Scale: scale.Get(), LineHeight: lineH.Get(), CellWidth: cellW.Get()})
+		tf, cf := termFont.Get(), chatFont.Get()
+		saveSettings(lookSettings{
+			Theme:         theme.Get(),
+			TerminalScale: termScale.Get(),
+			ChatScale:     chatScale.Get(),
+			LineHeight:    lineH.Get(),
+			CellWidth:     cellW.Get(),
+			TerminalFont:  &tf,
+			ChatFont:      &cf,
+			SidebarMode:   sidebarMode.Get(),
+		})
 	})
 }

@@ -17,20 +17,20 @@ import (
 
 // workspaceView renders the active tab's tree. The caller wraps it in a
 // Dynamic on Layout.Version so structural changes rebuild it.
-func workspaceView(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], scale *core.Signal[float32]) core.Node {
+func workspaceView(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], look appLook) core.Node {
 	tab := store.Layout.ActiveTab()
 	if tab == nil {
 		return emptyWorkspace(cx, store)
 	}
 	if tab.Zoom != "" {
 		if _, p := herd.FindPane(tab, tab.Zoom); p != nil {
-			return renderPane(cx, store, theme, draft, scale, tab, p)
+			return renderPane(cx, store, theme, draft, look, tab, p)
 		}
 	}
 	if tab.Root == nil {
 		return emptyWorkspace(cx, store)
 	}
-	return renderNode(cx, store, theme, draft, scale, tab, tab.Root)
+	return renderNode(cx, store, theme, draft, look, tab, tab.Root)
 }
 
 func emptyWorkspace(cx *core.Scope, store *herd.Store) core.Node {
@@ -43,14 +43,14 @@ func emptyWorkspace(cx *core.Scope, store *herd.Store) core.Node {
 
 // renderNode lays out one node of the split tree: a pane card at a leaf,
 // or two children around a draggable divider at a split.
-func renderNode(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], scale *core.Signal[float32], tab *herd.Tab, n *herd.Node) core.Node {
+func renderNode(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], look appLook, tab *herd.Tab, n *herd.Node) core.Node {
 	if n == nil {
 		return core.View{}
 	}
 	if n.Pane != nil {
-		return renderPane(cx, store, theme, draft, scale, tab, n.Pane)
+		return renderPane(cx, store, theme, draft, look, tab, n.Pane)
 	}
-	return splitNode{store: store, theme: theme, draft: draft, scale: scale, tab: tab, node: n}.Render(cx)
+	return splitNode{store: store, theme: theme, draft: draft, look: look, tab: tab, node: n}.Render(cx)
 }
 
 // splitState remembers a split's drag between rebuilds.
@@ -79,7 +79,7 @@ type splitNode struct {
 	store *herd.Store
 	theme *core.Signal[string]
 	draft *core.Signal[string]
-	scale *core.Signal[float32]
+	look  appLook
 	tab   *herd.Tab
 	node  *herd.Node
 }
@@ -93,8 +93,8 @@ func (s splitNode) Render(cx *core.Scope) core.Node {
 	if n.Vertical {
 		dir = core.Column
 	}
-	childA := renderNode(cx, s.store, s.theme, s.draft, s.scale, s.tab, n.A)
-	childB := renderNode(cx, s.store, s.theme, s.draft, s.scale, s.tab, n.B)
+	childA := renderNode(cx, s.store, s.theme, s.draft, s.look, s.tab, n.A)
+	childB := renderNode(cx, s.store, s.theme, s.draft, s.look, s.tab, n.B)
 
 	// The divider: drag moves its share to the pointer, double-click halves.
 	divider := core.View{
@@ -171,7 +171,7 @@ func (s splitNode) Render(cx *core.Scope) core.Node {
 
 // renderPane draws one pane card: a rounded card with its program header
 // over the terminal grid or transcript.
-func renderPane(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], scale *core.Signal[float32], tab *herd.Tab, p *herd.Pane) core.Node {
+func renderPane(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], look appLook, tab *herd.Tab, p *herd.Pane) core.Node {
 	c := ui.ColorsOf(cx)
 	focused := tab.Focus == p.ID
 	if p.Address == "" {
@@ -260,12 +260,12 @@ func renderPane(cx *core.Scope, store *herd.Store, theme *core.Signal[string], d
 	var body core.Node
 	if p.Chat {
 		body = core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(10), Gap: 8, Background: c.Surface()}, Children: []core.Node{
-			transcript(cx, store),
-			composer(cx, store, draft),
+			transcript(cx, store, look),
+			composer(cx, store, draft, look),
 		}}
 	} else {
-		body = TerminalGrid{Store: store, Address: p.Address, Theme: theme.Get, Family: monoFont(cx),
-			Scale: func() float32 { return scale.Get() }}.Render(cx)
+		body = TerminalGrid{Store: store, Address: p.Address, Theme: theme.Get, FamilyFunc: look.termFamily,
+			Scale: look.termMul}.Render(cx)
 	}
 
 	return core.View{

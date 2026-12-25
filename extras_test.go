@@ -54,10 +54,16 @@ func TestSettingsRoundTrip(t *testing.T) {
 	t.Setenv("HERDR_CONFIG_DIR", dir)
 	t.Setenv("HERDR_PERSIST", "on")
 	t.Setenv("HERDR_DEMO", "")
-	in := lookSettings{Theme: "Nord", Scale: 1.2, LineHeight: 1.3, CellWidth: 0.9}
+	tf, cf := "", "Menlo"
+	in := lookSettings{Theme: "Nord", TerminalScale: 1.2, ChatScale: 1.1,
+		LineHeight: 1.3, CellWidth: 0.9, TerminalFont: &tf, ChatFont: &cf, SidebarMode: "agents"}
 	saveSettings(in)
 	got := loadSettings()
-	if got != in {
+	if got.Theme != in.Theme || got.TerminalScale != in.TerminalScale || got.ChatScale != in.ChatScale ||
+		got.LineHeight != in.LineHeight || got.CellWidth != in.CellWidth ||
+		got.SidebarMode != in.SidebarMode ||
+		got.TerminalFont == nil || *got.TerminalFont != tf ||
+		got.ChatFont == nil || *got.ChatFont != cf {
 		t.Fatalf("round trip %+v, want %+v", got, in)
 	}
 	// Persistence off touches nothing.
@@ -66,6 +72,26 @@ func TestSettingsRoundTrip(t *testing.T) {
 	saveSettings(in)
 	if _, err := os.Stat(filepath.Join(dir, "settings.json")); !os.IsNotExist(err) {
 		t.Fatal("persistence off wrote a file")
+	}
+}
+
+// An older settings.json with the single scale migrates it to the terminal
+// font size and keeps the other fields at their defaults.
+func TestSettingsMigratesLegacyScale(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HERDR_CONFIG_DIR", dir)
+	t.Setenv("HERDR_PERSIST", "on")
+	t.Setenv("HERDR_DEMO", "")
+	raw := `{"theme":"Nord","scale":1.2,"line_height":1.3}`
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := loadSettings()
+	if got.TerminalScale != 1.2 || got.Scale != 0 || got.Theme != "Nord" || got.LineHeight != 1.3 {
+		t.Fatalf("migrated settings = %+v, want terminal_scale 1.2", got)
+	}
+	if got.TerminalFont != nil || got.ChatFont != nil {
+		t.Fatalf("legacy file invented fonts: %+v", got)
 	}
 }
 
@@ -222,5 +248,54 @@ func TestLayoutIDsSpaceAndTabTitle(t *testing.T) {
 		B: &herd.Node{ID: "n4", Pane: &herd.Pane{ID: "p2", Address: "t1"}}}}
 	if got := tabTitle(store, split); got == "t10p" || got == "" {
 		t.Fatalf("split tab title = %q, want the live terminal's name", got)
+	}
+}
+
+// Changing chat/terminal text settings and the sidebar mode through the
+// watched signals writes them to settings.json.
+func TestPersistWorkspaceWritesLookFields(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HERDR_CONFIG_DIR", dir)
+	t.Setenv("HERDR_PERSIST", "on")
+	t.Setenv("HERDR_DEMO", "")
+	clk := core.NewManualClock(time.Now())
+	cx := core.NewRoot(core.RootOptions{Post: func(fn func()) { fn() }, Clock: clk})
+	defer cx.Dispose()
+	store := herd.NewStore(cx)
+	theme := core.NewSignal(cx, "Ink")
+	termScale := core.NewSignal(cx, float32(1.1))
+	chatScale := core.NewSignal(cx, float32(1.2))
+	lineH := core.NewSignal(cx, float32(1))
+	cellW := core.NewSignal(cx, float32(1))
+	termFont := core.NewSignal(cx, "")
+	chatFont := core.NewSignal(cx, "Menlo")
+	mode := core.NewSignal(cx, "sessions")
+	persistWorkspace(cx, store, theme, termScale, chatScale, lineH, cellW, termFont, chatFont, mode)
+	cx.Post(func() {})
+	chatScale.Set(1.3)
+	termFont.Set("Menlo")
+	chatFont.Set("")
+	mode.Set("agents")
+	cx.Post(func() {})
+	var got lookSettings
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got = loadSettings()
+		if got.ChatScale == 1.3 && got.SidebarMode == "agents" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("settings.json never saw the change: %+v", got)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got.TerminalScale != 1.1 || got.ChatScale != 1.3 || got.SidebarMode != "agents" {
+		t.Fatalf("persisted look = %+v", got)
+	}
+	if got.TerminalFont == nil || *got.TerminalFont != "Menlo" {
+		t.Fatalf("terminal_font = %v, want Menlo", got.TerminalFont)
+	}
+	if got.ChatFont == nil || *got.ChatFont != "" {
+		t.Fatalf("chat_font = %v, want empty system default", got.ChatFont)
 	}
 }

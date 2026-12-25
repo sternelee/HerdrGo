@@ -31,6 +31,48 @@ func clampLook(v, lo, hi float32) float32 {
 	return v
 }
 
+// appLook carries the terminal and chat text signals through the view tree.
+type appLook struct {
+	termScale *core.Signal[float32]
+	chatScale *core.Signal[float32]
+	termFont  *core.Signal[string]
+	chatFont  *core.Signal[string]
+}
+
+func (l appLook) termMul() float32 {
+	if l.termScale == nil {
+		return 1
+	}
+	if v := l.termScale.Get(); v > 0 {
+		return v
+	}
+	return 1
+}
+
+func (l appLook) termFamily() string {
+	if l.termFont == nil {
+		return ""
+	}
+	return l.termFont.Get()
+}
+
+func (l appLook) chatMul() float32 {
+	if l.chatScale == nil {
+		return 1
+	}
+	if v := l.chatScale.Get(); v > 0 {
+		return v
+	}
+	return 1
+}
+
+func (l appLook) chatFamily() string {
+	if l.chatFont == nil {
+		return ""
+	}
+	return l.chatFont.Get()
+}
+
 // adjustLook nudges a Look multiplier by delta, staying in [0.8, 2.0] on
 // tenths.
 func adjustLook(sig *core.Signal[float32], delta float32) {
@@ -67,9 +109,22 @@ func Root(cx *core.Scope) core.Node {
 	theme := core.NewSignal(cx, themeName)
 	settingsOpen := core.NewSignal(cx, false)
 	paletteOpen := core.NewSignal(cx, false)
-	fontScale := core.NewSignal(cx, clampLook(saved.Scale, 0.8, 1.4))
+	termScale := core.NewSignal(cx, clampLook(saved.TerminalScale, 0.8, 1.4))
+	chatScale := core.NewSignal(cx, clampLook(saved.ChatScale, 0.8, 1.4))
 	lineMul := core.NewSignal(cx, clampLook(saved.LineHeight, 0.8, 2.0))
 	cellMul := core.NewSignal(cx, clampLook(saved.CellWidth, 0.8, 2.0))
+	termFontDefault := builtinFont(cx)
+	if saved.TerminalFont != nil {
+		termFontDefault = *saved.TerminalFont
+	}
+	chatFontDefault := ""
+	if saved.ChatFont != nil {
+		chatFontDefault = *saved.ChatFont
+	}
+	termFont := core.NewSignal(cx, termFontDefault)
+	chatFont := core.NewSignal(cx, chatFontDefault)
+	sidebarMode := core.NewSignal(cx, normalizeSidebarMode(saved.SidebarMode))
+	look := appLook{termScale: termScale, chatScale: chatScale, termFont: termFont, chatFont: chatFont}
 	lookLineH, lookCellW = lineMul, cellMul
 	peekTerminal = store.PeekOpen
 	openURL = func(uri string) { cx.OpenURL(uri, nil) }
@@ -81,7 +136,7 @@ func Root(cx *core.Scope) core.Node {
 			store.Select(rest)
 		}
 	})
-	persistWorkspace(cx, store, theme, fontScale, lineMul, cellMul)
+	persistWorkspace(cx, store, theme, termScale, chatScale, lineMul, cellMul, termFont, chatFont, sidebarMode)
 	renameOpen := core.NewSignal(cx, false)
 	renameDraft := core.NewSignal(cx, "")
 	renameCtl = &renameState{open: renameOpen, draft: renameDraft}
@@ -90,20 +145,30 @@ func Root(cx *core.Scope) core.Node {
 	machineName := core.NewSignal(cx, "")
 	machineCtl.open = addMachineOpen
 	if cx.Env().Idiom() == core.IdiomWatch {
-		return watchRoot(cx, store, draft)
+		return watchRoot(cx, store, draft, look)
 	}
 	// The sidebar starts expanded, including on phones: the herd is the
 	// app's entry point. Picking an agent on a narrow window folds it to
 	// make room for the conversation; the header's toggle reopens it.
 	sidebarOpen := core.NewSignal(cx, true)
-	bindShortcuts(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, draft, fontScale)
+	bindShortcuts(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, draft, termScale)
 
 	shell := ui.SidebarShell{
-		Sidebar: []core.Node{agentsSidebar(cx, store, func() {
+		Sidebar: []core.Node{agentsSidebar(cx, store, sidebarMode, func() {
 			if cx.Env().Window().Width < 700 {
 				sidebarOpen.Set(false)
 			}
 		})},
+		SidebarFooter: []core.Node{
+			ui.Button{
+				Icon: lucide.Settings, Label: "Settings", Text: "Settings",
+				Variant: ui.ButtonGhost, Size: ui.SizeSmall, Style: core.Style{FlexGrow: 1},
+				TestID: "settings-button",
+				OnPress: func() {
+					settingsOpen.Set(true)
+				},
+			},
+		},
 		Open: sidebarOpen.Get,
 		OnOpenChange: func(open bool) {
 			sidebarOpen.Set(open)
@@ -115,22 +180,22 @@ func Root(cx *core.Scope) core.Node {
 			headerRow(cx, store, draft, settingsOpen, paletteOpen, sidebarOpen),
 		},
 		Content: []core.Node{
-			contentArea(cx, store, theme, draft, fontScale),
+			contentArea(cx, store, theme, draft, look),
 		},
 	}
 	return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
 		shell,
-		peekOverlay(cx, store, theme, fontScale),
-		settingsSheet(cx, theme, settingsOpen, fontScale, lineMul, cellMul),
+		peekOverlay(cx, store, theme, look),
+		settingsSheet(cx, theme, settingsOpen, termScale, chatScale, lineMul, cellMul, termFont, chatFont),
 		renameSheet(cx, store, renameOpen, renameDraft),
 		machineSheet(cx, store, addMachineOpen, machineTarget, machineName),
-		palette(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, fontScale, addMachineOpen),
+		palette(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, termScale, addMachineOpen),
 	}}
 }
 
 // peekOverlay shows a peeked agent as a floating card over the workspace
 // (herdr-app's peek): its live terminal, a "Keep as tab" button and close.
-func peekOverlay(cx *core.Scope, store *herd.Store, theme *core.Signal[string], scale *core.Signal[float32]) core.Node {
+func peekOverlay(cx *core.Scope, store *herd.Store, theme *core.Signal[string], look appLook) core.Node {
 	return core.Dynamic(func(cx *core.Scope) core.Node {
 		addr := store.Peek.Get()
 		if addr == "" {
@@ -157,8 +222,8 @@ func peekOverlay(cx *core.Scope, store *herd.Store, theme *core.Signal[string], 
 					ui.Button{Icon: lucide.X, Label: "Close peek", Variant: ui.ButtonGhost, Size: ui.SizeSmall,
 						Side: 22, IconSize: 12, TestID: "peek-close", OnPress: store.PeekClose},
 				}),
-				TerminalGrid{Store: store, Address: addr, Theme: theme.Get, Family: monoFont(cx),
-					Scale: func() float32 { return scale.Get() }}.Render(cx),
+				TerminalGrid{Store: store, Address: addr, Theme: theme.Get, FamilyFunc: look.termFamily,
+					Scale: look.termMul}.Render(cx),
 			},
 		}
 	})
@@ -199,7 +264,7 @@ func machineSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], ta
 // contentArea is the tab strip over the active tab's split tree, both
 // rebuilt when the layout changes. The shell's header is one fixed-height
 // row, so the strip lives at the top of the content instead of doubling it.
-func contentArea(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], scale *core.Signal[float32]) core.Node {
+func contentArea(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], look appLook) core.Node {
 	return core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)}, Children: []core.Node{
 		noticeBar(cx, store),
 		core.Dynamic(func(cx *core.Scope) core.Node {
@@ -209,7 +274,7 @@ func contentArea(cx *core.Scope, store *herd.Store, theme *core.Signal[string], 
 		core.Dynamic(func(cx *core.Scope) core.Node {
 			store.Layout.Version.Get()
 			return core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)},
-				Children: []core.Node{workspaceView(cx, store, theme, draft, scale)}}
+				Children: []core.Node{workspaceView(cx, store, theme, draft, look)}}
 		}),
 	}}
 }
@@ -457,11 +522,12 @@ func hStack(style core.Style, children []core.Node) core.Node {
 	return core.View{Style: style, Children: children}
 }
 
-// agentsSidebar is the machines and agents list.
-func agentsSidebar(cx *core.Scope, store *herd.Store, onPicked func()) core.Node {
+// agentsSidebar is the machines and agents list, switchable between all
+// live sessions and only agent terminals.
+func agentsSidebar(cx *core.Scope, store *herd.Store, mode *core.Signal[string], onPicked func()) core.Node {
 	c := ui.ColorsOf(cx)
 	sidebar := ui.Sidebar{
-		SectionsFunc: func() []ui.SidebarSection { return sections(cx, store) },
+		SectionsFunc: func() []ui.SidebarSection { return sections(cx, store, mode) },
 		Selected: func() string {
 			addr := store.Selected.Get()
 			if addr == "" {
@@ -493,13 +559,43 @@ func agentsSidebar(cx *core.Scope, store *herd.Store, onPicked func()) core.Node
 			},
 		},
 	}}
+	modeBar := core.View{Style: core.Style{Padding: core.Symmetric(6, 8)}, Children: []core.Node{
+		ui.ToggleGroup{Label: "Sidebar list", TestID: "sidebar-mode", Style: core.Style{FlexGrow: 1}, Children: []core.Node{
+			ui.ToggleButton{
+				Text: "Sessions", Label: "Sessions", TestID: "list-sessions",
+				On: func() bool { return normalizeSidebarMode(mode.Get()) != "agents" },
+				OnChange: func(on bool) {
+					if on {
+						mode.Set("sessions")
+					}
+				},
+			},
+			ui.ToggleButton{
+				Text: "Agents", Label: "Agents", TestID: "list-agents",
+				On: func() bool { return mode.Get() == "agents" },
+				OnChange: func(on bool) {
+					if on {
+						mode.Set("agents")
+					}
+				},
+			},
+		}},
+	}}
 	return core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)}, Children: []core.Node{
+		modeBar,
 		filterBox,
 		core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)}, Children: []core.Node{sidebar}},
 	}}
 }
 
-func sections(cx *core.Scope, store *herd.Store) []ui.SidebarSection {
+func normalizeSidebarMode(mode string) string {
+	if mode == "agents" {
+		return "agents"
+	}
+	return "sessions"
+}
+
+func sections(cx *core.Scope, store *herd.Store, mode *core.Signal[string]) []ui.SidebarSection {
 	machines := store.Machines.Get()
 	terminals := store.Terminals.Get()
 
@@ -537,10 +633,14 @@ func sections(cx *core.Scope, store *herd.Store) []ui.SidebarSection {
 	// Agents grouped by the folder they run in, the blocked ones counted.
 	// The filter narrows them by name, address, folder or status.
 	filter := strings.ToLower(strings.TrimSpace(store.Filter.Get()))
+	agentsOnly := mode != nil && mode.Get() == "agents"
 	bySpace := map[string][]herd.Terminal{}
 	var order []string
 	for _, t := range terminals {
 		if !t.Live() {
+			continue
+		}
+		if agentsOnly && !isAgentTerminal(t) {
 			continue
 		}
 		if filter != "" && !agentMatches(store, t, filter) {
@@ -604,6 +704,35 @@ func sections(cx *core.Scope, store *herd.Store) []ui.SidebarSection {
 		agentSections = append(agentSections, sec)
 	}
 	return agentSections
+}
+
+// isAgentTerminal reports whether a terminal runs a coding agent rather
+// than a plain shell or utility. The core names it in Agent; when a list
+// omits that (as the demo does), the foreground program and status app
+// still identify known agents.
+func isAgentTerminal(t herd.Terminal) bool {
+	if a := strings.ToLower(baseName(t.Agent)); a != "" {
+		if a == "shell" || shells[a] {
+			return false
+		}
+		return true
+	}
+	for _, cand := range []string{terminalProcessName(t), baseName(t.Name), t.ForegroundName} {
+		c := strings.ToLower(cand)
+		if c == "" || c == "shell" || shells[c] {
+			continue
+		}
+		if programOf(c).Agent {
+			return true
+		}
+	}
+	if t.Status != nil {
+		c := strings.ToLower(baseName(t.Status.App))
+		if c != "" && programOf(c).Agent {
+			return true
+		}
+	}
+	return false
 }
 
 // agentMatches reports whether a terminal matches the sidebar filter.
@@ -851,20 +980,40 @@ func renameSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], dra
 	}
 }
 
-// settingsSheet picks the terminal's colours and text size.
-func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal[bool], scale, lineMul, cellMul *core.Signal[float32]) core.Node {
+// settingsSheet picks the theme, fonts and text sizes for the terminal
+// and the chat transcript.
+func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal[bool],
+	termScale, chatScale, lineMul, cellMul *core.Signal[float32],
+	termFont, chatFont *core.Signal[string]) core.Node {
 	opts := make([]ui.Option[string], 0, len(uiThemeNames()))
 	for _, name := range uiThemeNames() {
 		opts = append(opts, ui.Option[string]{Value: name, Label: name})
 	}
+	fontOpts := fontOptions(cx)
 	c := ui.ColorsOf(cx)
+	heading := func(text string) core.Node {
+		return core.Text{Content: text, Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}}
+	}
+	fontRow := func(label, testID string, opts []ui.Option[string], sig *core.Signal[string]) core.Node {
+		return hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+			core.Text{Content: label, Style: core.Style{FontSize: 13, Color: c.Text(), FlexGrow: 1}},
+			ui.Select[string]{
+				Label:    label,
+				TestID:   testID,
+				Options:  opts,
+				Value:    sig.Get,
+				OnChange: sig.Set,
+				Style:    core.Style{Width: core.Pt(200)},
+			},
+		})
+	}
 	return ui.Sheet{
 		Open:    open.Get,
 		OnClose: func() { open.Set(false) },
 		Label:   "Settings",
 		TestID:  "settings-sheet",
 		Children: []core.Node{
-			core.Text{Content: "Terminal theme", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+			heading("Terminal theme"),
 			ui.Select[string]{
 				Label:   "Theme",
 				TestID:  "theme-select",
@@ -880,18 +1029,22 @@ func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal
 				},
 				Style: core.Style{FontSize: 12, Color: c.Muted()},
 			},
-			core.Text{Content: "Text size", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+			heading("Terminal font"),
+			fontRow("Terminal font", "terminal-font-select", fontOpts, termFont),
+			heading("Terminal text size"),
+			lookRow(cx, termScale, "scale", "Terminal text size", func() { adjustScale(termScale, -0.1) }, func() { adjustScale(termScale, 0.1) }),
 			hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
-				ui.Button{Text: "−", Label: "Smaller text", Variant: ui.ButtonSecondary, OnPress: func() { adjustScale(scale, -0.1) }, TestID: "scale-down"},
-				core.Text{ContentFunc: func() string { return fmt.Sprintf("%d%%", int(scale.Get()*100+0.5)) },
-					Style: core.Style{FontSize: 13, Color: c.Text(), MinWidth: core.Pt(48)}, TestID: "scale-value"},
-				ui.Button{Text: "+", Label: "Larger text", Variant: ui.ButtonSecondary, OnPress: func() { adjustScale(scale, 0.1) }, TestID: "scale-up"},
-				ui.Button{Text: "Reset", Variant: ui.ButtonGhost, OnPress: func() { scale.Set(1) }, TestID: "scale-reset"},
+				core.Text{Content: "Terminal line height", Style: core.Style{FontSize: 13, Color: c.Text(), FlexGrow: 1}},
+				lookRow(cx, lineMul, "line", "Line height", func() { adjustLook(lineMul, -0.1) }, func() { adjustLook(lineMul, 0.1) }),
 			}),
-			core.Text{Content: "Terminal line height", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
-			lookRow(cx, lineMul, "line", "Line height", func() { adjustLook(lineMul, -0.1) }, func() { adjustLook(lineMul, 0.1) }),
-			core.Text{Content: "Terminal cell width", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
-			lookRow(cx, cellMul, "cell", "Cell width", func() { adjustLook(cellMul, -0.1) }, func() { adjustLook(cellMul, 0.1) }),
+			hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+				core.Text{Content: "Terminal cell width", Style: core.Style{FontSize: 13, Color: c.Text(), FlexGrow: 1}},
+				lookRow(cx, cellMul, "cell", "Cell width", func() { adjustLook(cellMul, -0.1) }, func() { adjustLook(cellMul, 0.1) }),
+			}),
+			heading("Chat font"),
+			fontRow("Chat font", "chat-font-select", fontOpts, chatFont),
+			heading("Chat text size"),
+			lookRow(cx, chatScale, "chat-scale", "Chat text size", func() { adjustScale(chatScale, -0.1) }, func() { adjustScale(chatScale, 0.1) }),
 		},
 	}
 }
@@ -910,7 +1063,7 @@ func lookRow(cx *core.Scope, sig *core.Signal[float32], id, label string, down, 
 
 // watchRoot is the round-screen version: one agent at a time, its
 // transcript, a compact composer.
-func watchRoot(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) core.Node {
+func watchRoot(cx *core.Scope, store *herd.Store, draft *core.Signal[string], look appLook) core.Node {
 	c := ui.ColorsOf(cx)
 	return core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(8), Gap: 6,
 		PaddingEnv: core.EnvAll(core.EnvSafeArea)}, Children: []core.Node{
@@ -920,36 +1073,38 @@ func watchRoot(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) co
 			TestID:      "open-name",
 		},
 		core.Scroll{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
-			core.View{Style: core.Style{Gap: 4}, Children: transcriptRows(cx, store)},
+			core.View{Style: core.Style{Gap: 4}, Children: transcriptRows(cx, store, look)},
 		}},
-		composer(cx, store, draft),
+		composer(cx, store, draft, look),
 	}}
 }
 
 // transcriptRows builds the transcript's rows as plain children, for the
 // small screens where a recycled list is overkill.
-func transcriptRows(cx *core.Scope, store *herd.Store) []core.Node {
+func transcriptRows(cx *core.Scope, store *herd.Store, look appLook) []core.Node {
 	blocks := store.Blocks.Get()
+	family, scale := look.chatFamily(), look.chatMul()
 	nodes := make([]core.Node, 0, len(blocks))
 	for i, b := range blocks {
-		nodes = append(nodes, blockRow(cx, b, i))
+		nodes = append(nodes, blockRow(cx, b, i, family, scale))
 	}
 	return nodes
 }
 
 // transcript is the open agent's screen as a conversation.
-func transcript(cx *core.Scope, store *herd.Store) core.Node {
+func transcript(cx *core.Scope, store *herd.Store, look appLook) core.Node {
 	return core.Dynamic(func(cx *core.Scope) core.Node {
 		store.Age.Get()
+		family, scale := look.chatFamily(), look.chatMul()
 		blocks := store.Blocks.Get()
 		rows := make([]core.Node, 0, len(blocks))
 		for i, b := range blocks {
-			rows = append(rows, blockRow(cx, b, i))
+			rows = append(rows, blockRow(cx, b, i, family, scale))
 		}
 		if len(rows) == 0 {
 			rows = append(rows, core.Text{
 				Content: "No messages yet.",
-				Style:   core.Style{FontSize: 13, Color: ui.ColorsOf(cx).Muted()},
+				Style:   core.Style{FontFamily: family, FontSize: core.Points(13 * scale), Color: ui.ColorsOf(cx).Muted()},
 			})
 		}
 		return core.Scroll{
@@ -963,27 +1118,31 @@ func transcript(cx *core.Scope, store *herd.Store) core.Node {
 }
 
 // blockRow draws one block: the user's line right-aligned, prose plain,
-// tool calls with their output in an inset, code in a dark card.
-func blockRow(cx *core.Scope, b herd.Block, i int) core.Node {
+// tool calls with their output in an inset, code in a dark card. The chat
+// font and size apply to every row.
+func blockRow(cx *core.Scope, b herd.Block, i int, family string, scale float32) core.Node {
+	if scale <= 0 {
+		scale = 1
+	}
 	c := ui.ColorsOf(cx)
 	switch b.Kind {
 	case herd.User:
 		return core.View{Style: core.Style{AlignSelf: core.AlignEnd, Background: c.AccentFill(),
 			CornerRadius: 12, Padding: core.Symmetric(8, 12), MaxWidth: core.Pct(80)}, Children: []core.Node{
-			core.Text{Content: b.Text, Style: core.Style{Color: c.OnAccent()}, TestID: fmt.Sprintf("msg-%d", i)},
+			core.Text{Content: b.Text, Style: core.Style{Color: c.OnAccent(), FontFamily: family, FontSize: core.Points(14 * scale)}, TestID: fmt.Sprintf("msg-%d", i)},
 		}}
 	case herd.Tool:
 		var children []core.Node
-		children = append(children, core.Text{Content: b.Text, Style: core.Style{FontSize: 13, Color: c.Text()}})
+		children = append(children, core.Text{Content: b.Text, Style: core.Style{FontFamily: family, FontSize: core.Points(13 * scale), Color: c.Text()}})
 		for _, line := range b.Lines {
-			children = append(children, core.Text{Content: line, Style: core.Style{FontSize: 12, Color: c.Muted()}})
+			children = append(children, core.Text{Content: line, Style: core.Style{FontFamily: family, FontSize: core.Points(12 * scale), Color: c.Muted()}})
 		}
 		return core.View{Style: core.Style{Background: c.Inset(), CornerRadius: 8,
 			Padding: core.All(10), Gap: 4, MaxWidth: core.Pct(90)}, Children: children}
 	case herd.Code:
 		return core.View{Style: core.Style{Background: c.Code(), CornerRadius: 8,
 			Padding: core.All(10), MaxWidth: core.Pct(90)}, Children: []core.Node{
-			core.Text{Content: b.Text, Style: core.Style{FontSize: 12, Color: c.Text(), FontFamily: "JetBrains Mono"}},
+			core.Text{Content: b.Text, Style: core.Style{FontFamily: family, FontSize: core.Points(12 * scale), Color: c.Text()}},
 		}}
 	default: // Prose and ToolOut
 		text := b.Text
@@ -991,7 +1150,7 @@ func blockRow(cx *core.Scope, b herd.Block, i int) core.Node {
 			text = joinLines(b.Lines)
 		}
 		return core.Text{Content: text, Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1),
-			Color: c.Text(), FontSize: 14}, TestID: fmt.Sprintf("msg-%d", i)}
+			Color: c.Text(), FontFamily: family, FontSize: core.Points(14 * scale)}, TestID: fmt.Sprintf("msg-%d", i)}
 	}
 }
 
@@ -1007,7 +1166,7 @@ func joinLines(lines []string) string {
 }
 
 // composer sends the draft to the open agent; a leading / is a command.
-func composer(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) core.Node {
+func composer(cx *core.Scope, store *herd.Store, draft *core.Signal[string], look appLook) core.Node {
 	send := func() {
 		text := draft.Get()
 		draft.Set("")
@@ -1021,7 +1180,7 @@ func composer(cx *core.Scope, store *herd.Store, draft *core.Signal[string]) cor
 			OnSubmit:    func(string) { send() },
 			Placeholder: "Message the agent, or / for commands",
 			TestID:      "composer",
-			Style:       core.Style{FlexGrow: 1},
+			Style:       core.Style{FlexGrow: 1, FontFamily: look.chatFamily(), FontSize: core.Points(13 * look.chatMul())},
 		},
 		ui.Button{
 			Text:     "Send",

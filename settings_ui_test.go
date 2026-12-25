@@ -1,0 +1,94 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+// The sidebar footer's gear opens Settings, and the header entry still does.
+func TestSidebarFooterSettings(t *testing.T) {
+	app := startDemo(t)
+	if !app.Exists("id:sidebar-footer") {
+		t.Fatal("sidebar footer is missing")
+	}
+	if !app.Exists("id:settings-button") {
+		t.Fatal("settings button is missing from the sidebar footer")
+	}
+	app.Press("id:settings-button")
+	app.Settle()
+	if !app.Exists("id:settings-sheet") && !app.Exists("id:theme-select") {
+		t.Fatal("the footer settings button did not open the sheet")
+	}
+	texts := strings.Join(app.Texts(), " ")
+	for _, want := range []string{"Terminal font", "Chat font", "Chat text size"} {
+		if !strings.Contains(texts, want) {
+			t.Fatalf("settings sheet is missing %q: %s", want, texts)
+		}
+	}
+	// The header's existing Theme button still opens Settings.
+	app.Key("escape")
+	app.Settle()
+	app.Press("id:theme-button")
+	app.Settle()
+	if !app.Exists("id:settings-sheet") && !app.Exists("id:theme-select") {
+		t.Fatal("the header theme button stopped opening Settings")
+	}
+}
+
+// Terminal and chat text sizes and fonts can be changed from Settings.
+func TestSettingsFontsAndSizes(t *testing.T) {
+	app := startDemo(t)
+	app.Press("id:settings-button")
+	app.Settle()
+	app.Press("id:chat-scale-up")
+	app.Settle()
+	if v := app.Find("id:chat-scale-value").Text; v != "110%" {
+		t.Fatalf("chat scale after + = %q, want 110%%", v)
+	}
+	app.Press("id:scale-up")
+	app.Settle()
+	if v := app.Find("id:scale-value").Text; v != "110%" {
+		t.Fatalf("terminal scale after + = %q, want 110%%", v)
+	}
+	// Select a different terminal font: the field shows the chosen option.
+	app.Press("id:terminal-font-select")
+	app.Settle()
+	app.Press("id:terminal-font-select-1")
+	app.Settle()
+	if !strings.Contains(strings.Join(app.Texts(), " "), "System Default") {
+		t.Fatal("terminal font selection did not show System Default")
+	}
+	app.Press("id:chat-font-select")
+	app.Settle()
+	app.Press("id:chat-font-select-0")
+	app.Settle()
+	if !strings.Contains(strings.Join(app.Texts(), " "), "JetBrains Mono") {
+		t.Fatal("chat font selection did not show JetBrains Mono")
+	}
+}
+
+// The sidebar switches between all sessions and only agent terminals; the
+// shell entry disappears in Agents mode while agents stay.
+func TestSidebarAgentsOnlyMode(t *testing.T) {
+	app := startDemo(t)
+	app.Settle()
+	if !app.Exists("id:agent-t4") {
+		t.Fatal("the demo shell session is missing in Sessions mode")
+	}
+	if !app.Exists("id:list-sessions") || !app.Exists("id:list-agents") {
+		t.Fatal("the Sessions/Agents switch is missing")
+	}
+	app.Press("id:list-agents")
+	app.Settle()
+	if app.Exists("id:agent-t4") {
+		t.Fatal("the shell session is still listed in Agents mode")
+	}
+	if !app.Exists("id:agent-t1") || !app.Exists("id:agent-t2") {
+		t.Fatal("agent sessions disappeared in Agents mode")
+	}
+	app.Press("id:list-sessions")
+	app.Settle()
+	if !app.Exists("id:agent-t4") {
+		t.Fatal("Sessions mode did not bring the shell back")
+	}
+}

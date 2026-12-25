@@ -38,6 +38,10 @@ var demoTerminals = []hc.Terminal{
 		State: "live", Cols: 80, Rows: 24, CreatedMs: ms(50 * time.Minute),
 		Status: &hc.Status{State: "working", Msg: "Deploying", App: "claude"}, StatusMs: ms(90 * time.Second),
 	},
+	{
+		Address: "t4", Name: "shell", Cwd: "/Users/sternelee/www/github/PinPon",
+		State: "live", Cols: 80, Rows: 24, CreatedMs: ms(10 * time.Minute),
+	},
 }
 
 var demoTranscripts = map[string][]Block{

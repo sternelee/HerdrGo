@@ -27,8 +27,18 @@ type TerminalGrid struct {
 	Theme func() string
 	// Family is the monospace family (registered font or fallback).
 	Family string
+	// FamilyFunc, when set, supplies the family on each paint (it reads
+	// the font setting signal).
+	FamilyFunc func() string
 	// Scale is the text size multiplier (nil means 1).
 	Scale func() float32
+}
+
+func (g TerminalGrid) familyNow() string {
+	if g.FamilyFunc != nil {
+		return g.FamilyFunc()
+	}
+	return g.Family
 }
 
 // Look settings: the line height and cell width multipliers (1 = 100%),
@@ -125,17 +135,18 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 						Style:  core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
 						Children: []core.Node{core.Text{
 							Content: "Attaching…",
-							Style:   core.Style{FontFamily: g.Family, FontSize: 12, Color: core.RGB(resolveTheme(cx, g.themeName()).Fg)},
+							Style:   core.Style{FontFamily: g.familyNow(), FontSize: 12, Color: core.RGB(resolveTheme(cx, g.themeName()).Fg)},
 						}},
 					}
 				}
 				scale := scaleNow()
+				family := g.familyNow()
 				th := themeOf(cx)
 				return uiterm.View{
 					Terminal:     t,
 					Theme:        th,
 					DarkTheme:    th,
-					Font:         core.Font{Family: g.Family, Size: core.Points(12 * scale)},
+					Font:         core.Font{Family: family, Size: core.Points(12 * scale)},
 					Padding:      baseterm.Padding{X: 6, Y: 4},
 					AutoFocus:    true,
 					PassKeys:     gridPassKeys(),
