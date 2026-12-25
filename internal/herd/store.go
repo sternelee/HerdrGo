@@ -535,13 +535,18 @@ func (s *Store) CloseTab(i int) {
 // focused terminal's folder and shows it when it appears (herdr-app's
 // behaviour); the demo picks the next free fake terminal instead.
 func (s *Store) NewTab() {
-	// Read the folder before the new tab's empty pane takes the focus:
-	// after it, there is no terminal left to inherit one from.
+	// Read the folder and space before the new tab's empty pane takes the
+	// focus: after it, there is no terminal left to inherit them from.
+	spaceID := ""
+	if active := s.Layout.ActiveTab(); active != nil {
+		spaceID = active.SpaceID
+	}
 	folder := s.folderFor()
 	t := s.Layout.NewTab()
 	if t == nil {
 		return
 	}
+	t.SpaceID = spaceID
 	panes := AllPanes(t)
 	if len(panes) == 0 {
 		return
@@ -1026,47 +1031,68 @@ func (s *Store) inheritCwd() string {
 	return ""
 }
 
-// folderFor is the folder a new terminal starts in: the focused pane's,
-// else a live terminal's, else our space's folder in the shared document,
-// else home. It is never empty, so terminal.run never leaves the core to
-// start the shell in its own working directory, "/".
+// folderFor is the folder a new terminal starts in (herdr-app's
+// prepare_tab chain): the active tab's focused pane's folder (OSC 7, then
+// the terminal's cwd), else the current space's folder in the shared
+// document, else home. It is never empty, so terminal.run never leaves the
+// core to start the shell in its own working directory, "/".
 func (s *Store) folderFor() string {
-	if d := s.inheritCwd(); d != "" {
+	if d := s.focusedPaneCwd(); d != "" {
 		return d
 	}
-	for _, t := range s.Terminals.Get() {
-		if !t.Live() {
-			continue
-		}
-		if t.Cwd != "" {
-			return t.Cwd
-		}
-		if t.Foreground != nil && t.Foreground.Cwd != "" {
-			return t.Foreground.Cwd
-		}
-		if t.ForegroundCwd != "" {
-			return t.ForegroundCwd
-		}
-	}
-	if d := s.spaceDocFolder(); d != "" {
+	if d := s.spaceDocFolder(s.activeSpaceID()); d != "" {
 		return d
 	}
-	if home, err := os.UserHomeDir(); err == nil {
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		return home
+	}
+	if home := os.Getenv("HOME"); home != "" {
+		return home
+	}
+	return "/"
+}
+
+// focusedPaneCwd is the active tab's focused pane's folder, "" when the
+// pane is empty or its terminal has no folder yet.
+func (s *Store) focusedPaneCwd() string {
+	tab := s.Layout.ActiveTab()
+	if tab == nil {
+		return ""
+	}
+	_, p := FindPane(tab, tab.Focus)
+	if p == nil || p.Address == "" {
+		return ""
+	}
+	if d := s.GridDir(p.Address); d != "" {
+		return d
+	}
+	if t, ok := s.findTerminal(p.Address); ok {
+		return terminalCwd(t)
 	}
 	return ""
 }
 
-// spaceDocFolder is the folder of HerdrGo's own space in the shared
-// document.
-func (s *Store) spaceDocFolder() string {
-	own := s.ownSpaceID()
+// activeSpaceID is the doc space of the active tab, "" for our own space.
+func (s *Store) activeSpaceID() string {
+	if tab := s.Layout.ActiveTab(); tab != nil {
+		return tab.SpaceID
+	}
+	return ""
+}
+
+// spaceDocFolder is the folder of spaceID (or our own space when empty) in
+// the shared document.
+func (s *Store) spaceDocFolder(spaceID string) string {
+	target := spaceID
+	if s.isOwnSpaceID(target) {
+		target = s.ownSpaceID()
+	}
 	for _, raw := range s.docSpaces {
 		var sp docSpace
 		if json.Unmarshal(raw, &sp) != nil {
 			continue
 		}
-		if sp.ID == own && sp.Folder != "" {
+		if sp.ID == target && sp.Folder != "" {
 			return sp.Folder
 		}
 	}

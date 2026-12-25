@@ -192,8 +192,17 @@ func (s *Store) isForeignTerminal(addr string) bool {
 // launchLabels are the labels a terminal.run call carries so Herdr.app can
 // group the terminal before the layout document catches up.
 func (s *Store) launchLabels(tabID, paneID string) map[string]any {
+	space := s.ownSpaceID()
+	for _, t := range s.Layout.Tabs {
+		if t.ID == tabID {
+			if t.SpaceID != "" {
+				space = t.SpaceID
+			}
+			break
+		}
+	}
 	return map[string]any{
-		labelHerdrSpace:  s.ownSpaceID(),
+		labelHerdrSpace:  space,
 		labelHerdrTab:    tabID,
 		labelHerdrSeen:   "0",
 		labelHerdrLaunch: paneID,
