@@ -7,7 +7,9 @@ package main
 
 import (
 	"encoding/binary"
+	"math"
 	"strings"
+	"sync"
 	"unicode/utf16"
 
 	"sternelee/herdr-go/internal/herd"
@@ -55,15 +57,61 @@ func lookMul(sig *core.Signal[float32]) float32 {
 	return 1
 }
 
+// gridMetricKey is the family and point size a measured cell box belongs
+// to (before the Look width/height multipliers).
+type gridMetricKey struct {
+	family string
+	size   float32
+}
+
+type gridCellBox struct {
+	w, h float32
+}
+
+var (
+	gridMetricMu    sync.Mutex
+	gridMetricCache = map[gridMetricKey]gridCellBox{}
+)
+
 // gridMetrics returns the cell box and font sizes for a scale, applying
-// the Look line-height and cell-width multipliers.
-func gridMetrics(scale float32) (cellWv, cellHv, fontSize, lineHeight float32) {
+// the Look line-height and cell-width multipliers. The cell box is measured
+// from the selected font the way base/terminal/view.go does, and cached by
+// (family, size); without a scope or when the measurement is zero it falls
+// back to the JetBrains Mono 12 pt metrics.
+func gridMetrics(cx *core.Scope, scale float32, family string) (cellWv, cellHv, fontSize, lineHeight float32) {
 	if scale <= 0 {
 		scale = 1
 	}
 	lineMul := lookMul(lookLineH)
 	cellMul := lookMul(lookCellW)
-	return 7.8 * scale * cellMul, 17.0 * scale * lineMul, 12 * scale, 17 * scale * lineMul
+	cellW, cellH := float32(7.8*scale), float32(17.0*scale)
+	if cx != nil {
+		size := core.Points(12 * scale)
+		key := gridMetricKey{family: family, size: float32(size)}
+		gridMetricMu.Lock()
+		box, ok := gridMetricCache[key]
+		gridMetricMu.Unlock()
+		if !ok {
+			f := core.Font{Family: family, Size: size}
+			m := cx.MeasureText(strings.Repeat("M", 16), f)
+			rawW := m.Width / 16
+			rawH := max(m.LineHeight, m.Ascent+m.Descent)
+			if rawW > 0 && rawH > 0 {
+				box = gridCellBox{
+					w: max(rawW, 1),
+					h: max(float32(math.Ceil(float64(rawH))), 1),
+				}
+				gridMetricMu.Lock()
+				gridMetricCache[key] = box
+				gridMetricMu.Unlock()
+				ok = true
+			}
+		}
+		if ok && box.w > 0 && box.h > 0 {
+			cellW, cellH = box.w, box.h
+		}
+	}
+	return cellW * cellMul, cellH * lineMul, 12 * scale, 17 * scale * lineMul
 }
 
 // gridRefs binds each address's terminal.View ref so the palette's
@@ -101,7 +149,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 		OnLayout: func(b core.Bounds) {
 			// The pane measured its box: the first OnLayout starts the
 			// attach at that size; after that the mounted view owns sizing.
-			cw, ch, _, _ := gridMetrics(scaleNow())
+			cw, ch, _, _ := gridMetrics(cx, scaleNow(), g.familyNow())
 			store.GridSize(address, float32(b.Size.Width), float32(b.Size.Height), cw, ch)
 		},
 		Children: []core.Node{

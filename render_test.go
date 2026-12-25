@@ -34,3 +34,24 @@ func TestGridThemeMapping(t *testing.T) {
 		}
 	}
 }
+
+// Without a scope the grid metrics fall back to the JetBrains Mono 12 pt
+// box (7.8 x 17 pt cells) and scale linearly with the text size.
+func TestGridMetricsFallbackScales(t *testing.T) {
+	oldLine, oldCell := lookLineH, lookCellW
+	lookLineH, lookCellW = nil, nil
+	defer func() { lookLineH, lookCellW = oldLine, oldCell }()
+	w1, h1, f1, l1 := gridMetrics(nil, 1, "Menlo")
+	if w1 != 7.8 || h1 != 17.0 || f1 != 12 || l1 != 17.0 {
+		t.Fatalf("scale 1 metrics = %v %v %v %v, want 7.8 17 12 17", w1, h1, f1, l1)
+	}
+	w2, h2, f2, l2 := gridMetrics(nil, 2, "Menlo")
+	if w2 != 2*w1 || h2 != 2*h1 || f2 != 2*f1 || l2 != 2*l1 {
+		t.Fatalf("scale 2 metrics = %v %v %v %v, want twice scale 1", w2, h2, f2, l2)
+	}
+	// Zero or negative scale behaves as 1.
+	w0, h0, f0, _ := gridMetrics(nil, 0, "Menlo")
+	if w0 != w1 || h0 != h1 || f0 != f1 {
+		t.Fatalf("scale 0 metrics = %v %v %v, want scale 1 fallback", w0, h0, f0)
+	}
+}
