@@ -713,6 +713,19 @@ func terminalName(store *herd.Store, addr string) string {
 	return addr
 }
 
+// terminalExists reports whether the herd still lists addr.
+func terminalExists(store *herd.Store, addr string) bool {
+	if addr == "" {
+		return false
+	}
+	for _, t := range store.Terminals.Get() {
+		if t.Address == addr {
+			return true
+		}
+	}
+	return false
+}
+
 // terminalDisplayName names a terminal by the program it runs ("Claude
 // Code", "Shell"), not the prompt-like title; a non-synthetic name is
 // the fallback. Store.spawnShell labels new tabs "shell", which is ours

@@ -574,13 +574,17 @@ func tabTitle(store *herd.Store, t *herd.Tab) string {
 	if t.Title != "" {
 		return t.Title
 	}
-	if _, p := herd.FindPane(t, t.Focus); p != nil && p.Address != "" {
+	if _, p := herd.FindPane(t, t.Focus); p != nil && p.Address != "" && terminalExists(store, p.Address) {
 		return terminalName(store, p.Address)
 	}
 	for _, p := range herd.AllPanes(t) {
-		if p.Address != "" {
+		if p.Address != "" && terminalExists(store, p.Address) {
 			return terminalName(store, p.Address)
 		}
+	}
+	// A dead address is not a name: fall back to the title or "Tab".
+	if t.Title != "" {
+		return t.Title
 	}
 	return "Tab"
 }

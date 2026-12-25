@@ -893,7 +893,7 @@ func (s *Store) NewAgent(name, cwd string) {
 	if paneID != "" {
 		s.ownedPanes[paneID] = true
 	}
-	params := map[string]any{"labels": launchLabels(tabID, paneID)}
+	params := map[string]any{"labels": s.launchLabels(tabID, paneID)}
 	if cwd != "" {
 		params["cwd"] = cwd
 	}
@@ -956,7 +956,7 @@ func (s *Store) spawnShell(paneID string) {
 	if target != "" {
 		s.ownedPanes[target] = true
 	}
-	params := map[string]any{"labels": launchLabels(tabID, target)}
+	params := map[string]any{"labels": s.launchLabels(tabID, target)}
 	if cwd != "" {
 		params["cwd"] = cwd
 	}
@@ -1044,9 +1044,13 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 		s.Machines.Set(machines)
 	}
 	known := map[string]bool{}
+	live := map[string]bool{}
 	var fresh []string
 	for _, t := range terms {
 		known[t.Address] = true
+		if t.Live() {
+			live[t.Address] = true
+		}
 		if s.listsLoaded && !prevSet[t.Address] {
 			fresh = append(fresh, t.Address)
 		}
@@ -1057,6 +1061,12 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 		s.Layout.Restore(tabs, s.SavedActive)
 		s.SavedTabs = nil
 		s.Layout.PruneAddress(known)
+	}
+	// Now that the live terminals are known, drop dead document tabs
+	// adopted before the first list arrived (before pruning hides the
+	// dead addresses as empty panes).
+	if !s.listsLoaded {
+		s.pruneDeadDocTabs(live)
 	}
 	if s.listsLoaded {
 		s.Layout.PruneAddress(known)

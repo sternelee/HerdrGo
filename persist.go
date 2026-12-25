@@ -82,11 +82,12 @@ type layoutFile struct {
 }
 
 type tabFile struct {
-	ID    string    `json:"id"`
-	Title string    `json:"title,omitempty"`
-	Focus string    `json:"focus,omitempty"`
-	Zoom  string    `json:"zoom,omitempty"`
-	Root  *nodeFile `json:"root"`
+	ID      string    `json:"id"`
+	SpaceID string    `json:"space_id,omitempty"`
+	Title   string    `json:"title,omitempty"`
+	Focus   string    `json:"focus,omitempty"`
+	Zoom    string    `json:"zoom,omitempty"`
+	Root    *nodeFile `json:"root"`
 }
 
 type nodeFile struct {
@@ -130,7 +131,7 @@ func nodeFromFile(n *nodeFile, freshID func() string) *herd.Node {
 func snapshotLayout(l *herd.Layout) layoutFile {
 	out := layoutFile{Active: l.Active}
 	for _, t := range l.Tabs {
-		tf := tabFile{Title: t.Title, Focus: t.Focus, Zoom: t.Zoom, Root: nodeToFile(t.Root)}
+		tf := tabFile{ID: t.ID, SpaceID: t.SpaceID, Title: t.Title, Focus: t.Focus, Zoom: t.Zoom, Root: nodeToFile(t.Root)}
 		// Focus and zoom name panes; find their fresh IDs by walking the
 		// tree in the same order on restore, so store addresses instead.
 		tf.Focus = focusAddress(t)
@@ -185,13 +186,37 @@ func loadTabs() ([]*herd.Tab, int) {
 		next++
 		return "n" + itoaSafe(next)
 	}
+	// Keep saved tab IDs, and give a fresh ID to a legacy entry that
+	// predates ID persistence, so the shared document never sees an empty
+	// tab ID.
+	reserved := map[string]bool{}
+	for _, tf := range lf.Tabs {
+		if tf.ID != "" {
+			reserved[tf.ID] = true
+		}
+	}
+	used := map[string]bool{}
+	nextTabID := func() string {
+		for {
+			next++
+			id := "tab" + itoaSafe(next)
+			if !reserved[id] && !used[id] {
+				return id
+			}
+		}
+	}
 	var tabs []*herd.Tab
 	for _, tf := range lf.Tabs {
 		root := nodeFromFile(tf.Root, freshID)
 		if root == nil {
 			continue
 		}
-		t := &herd.Tab{Title: tf.Title, Root: root}
+		id := tf.ID
+		if id == "" || used[id] {
+			id = nextTabID()
+		}
+		used[id] = true
+		t := &herd.Tab{ID: id, SpaceID: tf.SpaceID, Title: tf.Title, Root: root}
 		// Focus and zoom were saved as addresses.
 		var panes []*herd.Pane
 		var walkPanes func(n *herd.Node)

@@ -444,3 +444,187 @@ func TestLaunchErrorIsVisible(t *testing.T) {
 		})
 	})
 }
+
+// applyDocTabs skips document tabs with an empty ID or whose addresses are
+// all dead, adopting only the live one.
+func TestApplyDocTabsSkipsEmptyIDAndDeadTabs(t *testing.T) {
+	fc := newStoreFakeCore(t)
+	doc := map[string]any{
+		"version": 3,
+		"value": map[string]any{"spaces": []any{map[string]any{
+			"id": "ext", "name": "External", "folder": "/e",
+			"tabs": []any{
+				map[string]any{"id": "", "name": "no-id", "root": map[string]any{
+					"id": "n1", "type": "block", "content": map[string]any{"terminal": "t1"}}},
+				map[string]any{"id": "dead", "name": "dead", "root": map[string]any{
+					"id": "n2", "type": "block", "content": map[string]any{"terminal": "t10p"}}},
+				map[string]any{"id": "ok", "name": "ok", "root": map[string]any{
+					"id": "n3", "type": "block", "content": map[string]any{"terminal": "t1"}}},
+			},
+		}}},
+	}
+	fc.hook = func(method string, params json.RawMessage) (any, map[string]any, bool) {
+		if method == "doc.get" {
+			return doc, nil, true
+		}
+		return nil, nil, false
+	}
+	st, eng, _ := testStoreWithFakeCore(t, fc)
+	eng.do(func() {
+		st.Terminals.Set([]Terminal{{Address: "t1", State: "live", Name: "t1"}})
+		st.listsLoaded = true
+		st.loadDoc()
+	})
+	waitEngine(t, eng, "doc adopted", func() bool {
+		return afValue(eng, func() bool { return st.docLoaded })
+	})
+	eng.do(func() {
+		if len(st.Layout.Tabs) != 1 || st.Layout.Tabs[0].ID != "ok" {
+			t.Fatalf("adopted tabs = %+v, want only the live id=ok tab", st.Layout.Tabs)
+		}
+		if PaneByAddress(st.Layout.Tabs[0], "t10p") != nil {
+			t.Fatal("dead t10p tab was adopted")
+		}
+	})
+}
+
+// Restarting twice keeps one tab in HerdrGo's space in the shared
+// document, reuses the existing HerdrGo space ID, and writes its real cwd
+// rather than the legacy "herdrgo" space with a dead duplicate tab.
+func TestDocRestartReusesOwnSpaceAndKeepsOneTab(t *testing.T) {
+	fc := newStoreFakeCore(t)
+	const officialID = "sp211b956837d9b24b1ff6fcbf3ea65242"
+	var mu sync.Mutex
+	version := uint64(7)
+	initSpace, _ := json.Marshal(map[string]any{
+		"id": officialID, "name": HerdrSpaceName, "folder": "/",
+		"tabs": []any{
+			map[string]any{"id": "", "name": "", "root": map[string]any{
+				"id": "n5002", "type": "block", "content": map[string]any{"terminal": "t10p"}}},
+			map[string]any{"id": "tabold", "name": "old", "root": map[string]any{
+				"id": "t11b", "type": "block", "content": map[string]any{"terminal": "t11b"}}},
+		},
+	})
+	spaces := []json.RawMessage{initSpace}
+	fc.hook = func(method string, params json.RawMessage) (any, map[string]any, bool) {
+		switch method {
+		case "doc.get":
+			mu.Lock()
+			defer mu.Unlock()
+			vals := make([]any, 0, len(spaces))
+			for _, raw := range spaces {
+				vals = append(vals, raw)
+			}
+			return map[string]any{"version": version, "value": map[string]any{"spaces": vals}}, nil, true
+		case "doc.set":
+			var p struct {
+				Version uint64 `json:"version"`
+				Value   struct {
+					Spaces []json.RawMessage `json:"spaces"`
+				} `json:"value"`
+			}
+			_ = json.Unmarshal(params, &p)
+			mu.Lock()
+			defer mu.Unlock()
+			spaces = append([]json.RawMessage(nil), p.Value.Spaces...)
+			version++
+			return map[string]any{"version": version}, nil, true
+		}
+		return nil, nil, false
+	}
+
+	cloneTabs := func(tabs []*Tab) []*Tab {
+		var cloneNode func(*Node) *Node
+		cloneNode = func(n *Node) *Node {
+			if n == nil {
+				return nil
+			}
+			out := &Node{ID: n.ID, Vertical: n.Vertical, Ratio: n.Ratio}
+			if n.Pane != nil {
+				p := *n.Pane
+				out.Pane = &p
+				return out
+			}
+			out.A, out.B = cloneNode(n.A), cloneNode(n.B)
+			return out
+		}
+		out := make([]*Tab, 0, len(tabs))
+		for _, tb := range tabs {
+			out = append(out, &Tab{ID: tb.ID, Title: tb.Title, SpaceID: tb.SpaceID,
+				Root: cloneNode(tb.Root), Focus: tb.Focus, Zoom: tb.Zoom})
+		}
+		return out
+	}
+	ourTab := func() *Tab {
+		return &Tab{ID: "tabA", Title: "work", Focus: "p1",
+			Root: &Node{ID: "n1", Pane: &Pane{ID: "p1", Address: "t1"}}}
+	}
+	persisted := []*Tab{ourTab(), {ID: "tabDead", Title: "dead", Focus: "p2",
+		Root: &Node{ID: "n2", Pane: &Pane{ID: "p2", Address: "t9"}}}}
+
+	for restart := 0; restart < 3; restart++ {
+		st, eng, _ := testStoreWithFakeCore(t, fc)
+		before := cloneTabs(persisted)
+		eng.do(func() {
+			st.Terminals.Set([]Terminal{{Address: "t1", State: "live", Name: "t1", Cwd: "/work/proj"}})
+			st.Layout.Restore(before, 0)
+			st.listsLoaded = true
+			st.requestDocSync()
+		})
+		waitEngine(t, eng, "restart doc sync", func() bool {
+			return afValue(eng, func() bool { return st.docLoaded && !st.docBusy })
+		})
+		eng.do(func() { persisted = cloneTabs(st.Layout.Tabs) })
+
+		mu.Lock()
+		if len(spaces) != 1 {
+			mu.Unlock()
+			t.Fatalf("restart %d doc spaces = %d, want 1 (%s)", restart, len(spaces), spaces)
+		}
+		var sp docSpace
+		if err := json.Unmarshal(spaces[0], &sp); err != nil {
+			mu.Unlock()
+			t.Fatal(err)
+		}
+		mu.Unlock()
+		if sp.ID != officialID {
+			t.Fatalf("restart %d space id = %q, want reused %s", restart, sp.ID, officialID)
+		}
+		if sp.Name != HerdrSpaceName || sp.Folder != "/work/proj" {
+			t.Fatalf("restart %d space = %+v, want name %s folder /work/proj", restart, sp, HerdrSpaceName)
+		}
+		if len(sp.Tabs) != 1 {
+			t.Fatalf("restart %d space tabs = %+v, want 1 live tab", restart, sp.Tabs)
+		}
+		if sp.Tabs[0].ID != "tabA" {
+			t.Fatalf("restart %d tab id = %q, want tabA", restart, sp.Tabs[0].ID)
+		}
+		var terminals []string
+		var walkDocTabs func(docNode)
+		walkDocTabs = func(n docNode) {
+			if n.Content != nil && n.Content.Terminal != nil && *n.Content.Terminal != "" {
+				terminals = append(terminals, *n.Content.Terminal)
+			}
+			for _, c := range n.Children {
+				walkDocTabs(c)
+			}
+		}
+		walkDocTabs(sp.Tabs[0].Root)
+		if len(terminals) != 1 || terminals[0] != "t1" {
+			t.Fatalf("restart %d tab terminals = %v, want only t1", restart, terminals)
+		}
+	}
+
+	// Terminal labels carry the reused space ID, not the legacy bare one.
+	foundLabel := false
+	for _, raw := range fc.called("terminal.label", "t1") {
+		p := decodeParams(t, raw)
+		labels, _ := p["labels"].(map[string]any)
+		if labels[labelHerdrSpace] == officialID {
+			foundLabel = true
+		}
+	}
+	if !foundLabel {
+		t.Fatal("terminal.label never used the reused HerdrGo space id")
+	}
+}

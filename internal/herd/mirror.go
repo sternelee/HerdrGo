@@ -135,10 +135,25 @@ func (s *Store) tabDocName(tab *Tab, index int) string {
 	return strconv.Itoa(index + 1)
 }
 
-// spaceFolder is the focused pane's folder, else home.
+// spaceFolder is the focused pane's folder, else a live terminal's
+// folder, else home.
 func (s *Store) spaceFolder() string {
 	if cwd := s.inheritCwd(); cwd != "" {
 		return cwd
+	}
+	for _, t := range s.Terminals.Get() {
+		if !t.Live() {
+			continue
+		}
+		if t.Cwd != "" {
+			return t.Cwd
+		}
+		if t.Foreground != nil && t.Foreground.Cwd != "" {
+			return t.Foreground.Cwd
+		}
+		if t.ForegroundCwd != "" {
+			return t.ForegroundCwd
+		}
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		return home
@@ -148,13 +163,40 @@ func (s *Store) spaceFolder() string {
 
 // launchLabels are the labels a terminal.run call carries so Herdr.app can
 // group the terminal before the layout document catches up.
-func launchLabels(tabID, paneID string) map[string]any {
+func (s *Store) launchLabels(tabID, paneID string) map[string]any {
 	return map[string]any{
-		labelHerdrSpace:  HerdrSpaceID,
+		labelHerdrSpace:  s.ownSpaceID(),
 		labelHerdrTab:    tabID,
 		labelHerdrSeen:   "0",
 		labelHerdrLaunch: paneID,
 	}
+}
+
+// ownSpaceID resolves HerdrGo's space in the shared document: reuse the
+// existing space named HerdrGo (as Herdr.app created it) instead of
+// writing a second tree under the bare legacy id. The legacy id is the
+// fallback before the document is known.
+func (s *Store) ownSpaceID() string {
+	for _, raw := range s.docSpaces {
+		var sp struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(raw, &sp) != nil {
+			continue
+		}
+		if sp.ID == "" || sp.ID == HerdrSpaceID || sp.Name != HerdrSpaceName {
+			continue
+		}
+		return sp.ID
+	}
+	return HerdrSpaceID
+}
+
+// isOwnSpaceID reports whether id names HerdrGo's own space (empty means
+// the local layout's own space).
+func (s *Store) isOwnSpaceID(id string) bool {
+	return id == "" || id == HerdrSpaceID || id == s.ownSpaceID()
 }
 
 // launchTarget picks the tab and pane a new terminal will show in.
@@ -193,7 +235,7 @@ func (s *Store) markShownOwned() {
 		return
 	}
 	for _, tab := range s.Layout.Tabs {
-		if tab.SpaceID != "" && tab.SpaceID != HerdrSpaceID {
+		if !s.isOwnSpaceID(tab.SpaceID) {
 			continue
 		}
 		for _, p := range AllPanes(tab) {
@@ -205,7 +247,7 @@ func (s *Store) markShownOwned() {
 					continue
 				}
 				sp := labelValue(t.Labels, labelHerdrSpace)
-				if sp == "" || sp == HerdrSpaceID {
+				if s.isOwnSpaceID(sp) {
 					if s.owned == nil {
 						s.owned = map[string]bool{}
 					}
@@ -238,10 +280,11 @@ func (s *Store) syncOwnership(exclude map[string]bool) {
 	if s.sentLabels == nil {
 		s.sentLabels = map[string]string{}
 	}
+	ownID := s.ownSpaceID()
 	placement := map[string]ownedPlace{}
 	ownIndex := 0 // position within our own space, not among external tabs
 	for _, tab := range s.Layout.Tabs {
-		if tab.SpaceID != "" && tab.SpaceID != HerdrSpaceID {
+		if !s.isOwnSpaceID(tab.SpaceID) {
 			continue
 		}
 		name := s.tabDocName(tab, ownIndex)
@@ -266,7 +309,7 @@ func (s *Store) syncOwnership(exclude map[string]bool) {
 			continue
 		}
 		sp := labelValue(term.Labels, labelHerdrSpace)
-		if sp != "" && sp != HerdrSpaceID {
+		if sp != "" && sp != HerdrSpaceID && sp != ownID {
 			continue // another client's terminal
 		}
 		place, shown := placement[term.Address]
@@ -274,7 +317,7 @@ func (s *Store) syncOwnership(exclude map[string]bool) {
 			switch {
 			case shown:
 				s.owned[term.Address] = true
-			case sp == HerdrSpaceID:
+			case sp != "" && (sp == HerdrSpaceID || sp == ownID):
 				s.owned[term.Address] = true
 			case labelValue(term.Labels, labelHerdrLaunch) != "" && s.ownedPanes[labelValue(term.Labels, labelHerdrLaunch)]:
 				s.owned[term.Address] = true
@@ -285,7 +328,7 @@ func (s *Store) syncOwnership(exclude map[string]bool) {
 		var updates map[string]string
 		if shown {
 			updates = map[string]string{
-				labelHerdrSpace: HerdrSpaceID,
+				labelHerdrSpace: ownID,
 				labelHerdrTab:   place.tabID,
 				labelWhere:      HerdrSpaceName + " / " + place.tabName,
 			}
@@ -327,14 +370,67 @@ func (s *Store) syncOwnership(exclude map[string]bool) {
 // --- shared layout document ---
 
 func (s *Store) ownSpace() docSpace {
-	sp := docSpace{ID: HerdrSpaceID, Name: HerdrSpaceName, Folder: s.spaceFolder(), Tabs: []docTab{}}
+	sp := docSpace{ID: s.ownSpaceID(), Name: HerdrSpaceName, Folder: s.spaceFolder(), Tabs: []docTab{}}
+	live := s.liveAddresses()
 	for _, tab := range s.Layout.Tabs {
-		if tab.SpaceID != "" && tab.SpaceID != HerdrSpaceID {
+		if !s.isOwnSpaceID(tab.SpaceID) {
+			continue
+		}
+		// An empty tab ID or a tab whose terminals are all dead would
+		// duplicate stale entries in the shared document.
+		if tab.ID == "" || tab.Root == nil {
+			continue
+		}
+		if s.listsLoaded && !tabHasLivePane(tab, live) {
 			continue
 		}
 		sp.Tabs = append(sp.Tabs, docTab{ID: tab.ID, Name: tab.Title, Root: docNodeFromLayout(tab.Root)})
 	}
 	return sp
+}
+
+// liveAddresses is the set of terminal addresses currently live.
+func (s *Store) liveAddresses() map[string]bool {
+	live := map[string]bool{}
+	for _, t := range s.Terminals.Get() {
+		if t.Live() && t.Address != "" {
+			live[t.Address] = true
+		}
+	}
+	return live
+}
+
+// tabHasLivePane reports whether a tab still shows a live terminal.
+func tabHasLivePane(tab *Tab, live map[string]bool) bool {
+	for _, p := range AllPanes(tab) {
+		if p.Address != "" && live[p.Address] {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneDeadDocTabs drops tabs adopted from the document once the first
+// terminal list shows all their addresses are dead.
+func (s *Store) pruneDeadDocTabs(live map[string]bool) bool {
+	changed := false
+	kept := make([]*Tab, 0, len(s.Layout.Tabs))
+	for _, t := range s.Layout.Tabs {
+		if t.fromDoc && !tabHasLivePane(t, live) {
+			changed = true
+			continue
+		}
+		kept = append(kept, t)
+	}
+	if !changed {
+		return false
+	}
+	s.Layout.Tabs = kept
+	if s.Layout.Active >= len(kept) {
+		s.Layout.Active = 0
+	}
+	s.Layout.bump()
+	return true
 }
 
 func docNodeFromLayout(n *Node) docNode {
@@ -472,11 +568,9 @@ func (s *Store) parseDocTabs(spacesRaw []json.RawMessage) []docTabInfo {
 			}
 			var addrs []string
 			collectPaneAddresses(root, &addrs)
-			id := tab.ID
-			if id == "" {
-				id = s.Layout.id("tab")
-			}
-			out = append(out, docTabInfo{SpaceID: sp.ID, SpaceName: sp.Name, ID: id, Name: tab.Name, Root: root, Addresses: addrs})
+			// Keep an empty ID empty: applyDocTabs skips such entries
+			// rather than adopting a stale document tab.
+			out = append(out, docTabInfo{SpaceID: sp.ID, SpaceName: sp.Name, ID: tab.ID, Name: tab.Name, Root: root, Addresses: addrs})
 		}
 	}
 	return out
@@ -484,10 +578,10 @@ func (s *Store) parseDocTabs(spacesRaw []json.RawMessage) []docTabInfo {
 
 func (s *Store) tabFromDoc(dt docTabInfo) *Tab {
 	space := dt.SpaceID
-	if space == HerdrSpaceID {
+	if s.isOwnSpaceID(space) {
 		space = ""
 	}
-	tab := &Tab{ID: dt.ID, Title: dt.Name, SpaceID: space, Root: dt.Root}
+	tab := &Tab{ID: dt.ID, Title: dt.Name, SpaceID: space, Root: dt.Root, fromDoc: true}
 	if tab.ID == "" {
 		tab.ID = s.Layout.id("tab")
 	}
@@ -521,6 +615,23 @@ func (s *Store) applyDocTabs(tabs []docTabInfo) bool {
 	shown := s.shownAddresses()
 	fresh := len(shown) == 0
 	changed := false
+	live := s.liveAddresses()
+	docLive := func(dt docTabInfo) []string {
+		if dt.ID == "" {
+			return nil
+		}
+		var out []string
+		for _, a := range dt.Addresses {
+			if a == "" {
+				continue
+			}
+			if s.listsLoaded && !live[a] {
+				continue
+			}
+			out = append(out, a)
+		}
+		return out
+	}
 	existingID := map[string]bool{}
 	for _, t := range s.Layout.Tabs {
 		existingID[t.ID] = true
@@ -528,7 +639,8 @@ func (s *Store) applyDocTabs(tabs []docTabInfo) bool {
 	if fresh {
 		var restored []*Tab
 		for _, dt := range tabs {
-			if len(dt.Addresses) == 0 {
+			addrs := docLive(dt)
+			if len(addrs) == 0 {
 				continue
 			}
 			tab := s.tabFromDoc(dt)
@@ -537,7 +649,7 @@ func (s *Store) applyDocTabs(tabs []docTabInfo) bool {
 			}
 			restored = append(restored, tab)
 			existingID[tab.ID] = true
-			for _, a := range dt.Addresses {
+			for _, a := range addrs {
 				shown[a] = true
 			}
 		}
@@ -549,14 +661,15 @@ func (s *Store) applyDocTabs(tabs []docTabInfo) bool {
 		}
 	}
 	for _, dt := range tabs {
-		if dt.SpaceID == HerdrSpaceID {
+		if s.isOwnSpaceID(dt.SpaceID) {
 			continue // our own space is the local layout
 		}
-		if len(dt.Addresses) == 0 || existingID[dt.ID] {
+		addrs := docLive(dt)
+		if len(addrs) == 0 || existingID[dt.ID] {
 			continue
 		}
 		missing := false
-		for _, a := range dt.Addresses {
+		for _, a := range addrs {
 			if !shown[a] {
 				missing = true
 				break
@@ -568,7 +681,7 @@ func (s *Store) applyDocTabs(tabs []docTabInfo) bool {
 		tab := s.tabFromDoc(dt)
 		s.Layout.Tabs = append(s.Layout.Tabs, tab)
 		existingID[tab.ID] = true
-		for _, a := range dt.Addresses {
+		for _, a := range addrs {
 			shown[a] = true
 		}
 		changed = true
@@ -598,7 +711,7 @@ func (s *Store) adoptLabeled(terms []Terminal) bool {
 			continue
 		}
 		space := labelValue(term.Labels, labelHerdrSpace)
-		if space == "" || space == HerdrSpaceID {
+		if s.isOwnSpaceID(space) {
 			continue // parked, hidden worker, or our own parked layout
 		}
 		labelTab := labelValue(term.Labels, labelHerdrTab)
@@ -613,7 +726,7 @@ func (s *Store) adoptLabeled(terms []Terminal) bool {
 		}
 		// An external label only joins a tab it owns; a colliding local
 		// tab gets a fresh tab instead of stealing its pane.
-		if existing != nil && space != HerdrSpaceID && existing.SpaceID != space {
+		if existing != nil && existing.SpaceID != space {
 			existing = nil
 		}
 		paneID := s.Layout.id("p")
@@ -663,26 +776,37 @@ func (s *Store) adoptLabeled(terms []Terminal) bool {
 }
 
 func (s *Store) docOurCanonical() string {
+	ownID := s.ownSpaceID()
+	legacy := ""
 	for _, raw := range s.docSpaces {
-		if rawSpaceID(raw) != HerdrSpaceID {
+		id := rawSpaceID(raw)
+		if id != ownID && id != HerdrSpaceID {
 			continue
 		}
+		canon := string(raw)
 		var sp docSpace
 		if json.Unmarshal(raw, &sp) == nil {
 			if b, err := json.Marshal(sp); err == nil {
-				return string(b)
+				canon = string(b)
 			}
 		}
-		return string(raw)
+		if id == ownID {
+			return canon
+		}
+		if legacy == "" {
+			legacy = canon
+		}
 	}
-	return ""
+	return legacy
 }
 
 func (s *Store) mergeOwnSpace(our json.RawMessage) []json.RawMessage {
+	ownID := s.ownSpaceID()
 	out := make([]json.RawMessage, 0, len(s.docSpaces)+1)
 	replaced := false
 	for _, raw := range s.docSpaces {
-		if rawSpaceID(raw) == HerdrSpaceID {
+		id := rawSpaceID(raw)
+		if id == ownID || id == HerdrSpaceID {
 			if !replaced {
 				out = append(out, our)
 				replaced = true

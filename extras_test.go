@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"sternelee/herdr-go/internal/herd"
 
@@ -160,5 +161,66 @@ func TestAddressResolver(t *testing.T) {
 		if addressTokenRune(c) {
 			t.Fatalf("%q should end a token", c)
 		}
+	}
+}
+
+func TestLayoutIDsSpaceAndTabTitle(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HERDR_CONFIG_DIR", dir)
+	t.Setenv("HERDR_PERSIST", "on")
+	t.Setenv("HERDR_DEMO", "")
+	raw := `{
+	  "active": 0,
+	  "tabs": [
+	    {"id":"tab-a","space_id":"sp211b","title":"work","focus":"t1",
+	     "root":{"pane":{"id":"p1","address":"t1"}}},
+	    {"title":"legacy","focus":"t2","root":{"pane":{"id":"p2","address":"t2"}}}
+	  ]
+	}`
+	if err := os.WriteFile(filepath.Join(dir, "layout.json"), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// First load restores the saved ID and SpaceID, and gives the legacy
+	// entry without an ID a fresh non-empty one.
+	tabs, _ := loadTabs()
+	if len(tabs) != 2 || tabs[0].ID != "tab-a" || tabs[0].SpaceID != "sp211b" {
+		t.Fatalf("first load tabs = %+v", tabs)
+	}
+	if tabs[1].ID == "" || tabs[1].ID == tabs[0].ID {
+		t.Fatalf("legacy tab id = %q, want fresh non-empty", tabs[1].ID)
+	}
+	legacyID := tabs[1].ID
+	// Two save/load cycles keep every tab ID and its space.
+	for i := 0; i < 2; i++ {
+		saveLayout(&herd.Layout{Tabs: tabs, Active: 0})
+		tabs, _ = loadTabs()
+		if len(tabs) != 2 {
+			t.Fatalf("cycle %d tabs %d", i, len(tabs))
+		}
+		if tabs[0].ID != "tab-a" || tabs[0].SpaceID != "sp211b" || tabs[1].ID != legacyID {
+			t.Fatalf("cycle %d tabs = %+v, %+v", i, tabs[0], tabs[1])
+		}
+	}
+
+	// tabTitle never shows a dead pane's bare address.
+	clk := core.NewManualClock(time.Now())
+	cx := core.NewRoot(core.RootOptions{Post: func(fn func()) { fn() }, Clock: clk})
+	defer cx.Dispose()
+	store := &herd.Store{Terminals: core.NewSignalFunc(cx, []herd.Terminal{},
+		func(a, b []herd.Terminal) bool { return len(a) == len(b) })}
+	store.Terminals.Set([]herd.Terminal{{Address: "t1", State: "live", Name: "shell"}})
+	dead := &herd.Tab{ID: "tab-d", Root: &herd.Node{ID: "n1", Pane: &herd.Pane{ID: "p1", Address: "t10p"}}, Focus: "p1"}
+	if got := tabTitle(store, dead); got != "Tab" {
+		t.Fatalf("dead tab title = %q, want Tab", got)
+	}
+	titled := &herd.Tab{ID: "tab-t", Title: "work", Root: dead.Root, Focus: "p1"}
+	if got := tabTitle(store, titled); got != "work" {
+		t.Fatalf("titled dead tab = %q, want work", got)
+	}
+	split := &herd.Tab{ID: "tab-s", Focus: "p2", Root: &herd.Node{ID: "n2", Ratio: 0.5,
+		A: &herd.Node{ID: "n3", Pane: &herd.Pane{ID: "p1", Address: "t10p"}},
+		B: &herd.Node{ID: "n4", Pane: &herd.Pane{ID: "p2", Address: "t1"}}}}
+	if got := tabTitle(store, split); got == "t10p" || got == "" {
+		t.Fatalf("split tab title = %q, want the live terminal's name", got)
 	}
 }

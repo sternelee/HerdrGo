@@ -37,6 +37,8 @@ type Tab struct {
 	Root    *Node
 	Focus   string // focused pane's ID
 	Zoom    string // pane ID shown alone, "" for the whole tree
+
+	fromDoc bool // adopted from the shared document, not saved locally
 }
 
 // Layout is the whole workspace: the tabs and which is active.
