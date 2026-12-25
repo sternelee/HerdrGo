@@ -18,16 +18,29 @@ func TestSelectFocusesExistingTab(t *testing.T) {
 		}
 		st.Layout.Active = 1
 	})
-	eng.do(func() { st.Select("t1") })
-	eng.idle()
-	if len(st.Layout.Tabs) != 2 {
-		t.Fatalf("Select added a tab: %d tabs", len(st.Layout.Tabs))
-	}
-	if st.Layout.Active != 0 {
-		t.Fatalf("Active = %d, want 0 (the tab showing t1)", st.Layout.Active)
-	}
-	if got := st.Layout.Tabs[1].Root.Pane.Address; got != "t2" {
-		t.Fatalf("tabB now shows %q, want t2 (untouched)", got)
+	for i := 0; i < 3; i++ {
+		// Switch away between selections so each Select has to find t1 again.
+		eng.do(func() { st.Layout.Active = 1 })
+		eng.do(func() { st.Select("t1") })
+		eng.idle()
+		if len(st.Layout.Tabs) != 2 {
+			t.Fatalf("Select %d added a tab: %d tabs", i+1, len(st.Layout.Tabs))
+		}
+		if st.Layout.Active != 0 {
+			t.Fatalf("Select %d: Active = %d, want 0 (the tab showing t1)", i+1, st.Layout.Active)
+		}
+		hits := 0
+		for _, tab := range st.Layout.Tabs {
+			if PaneByAddress(tab, "t1") != nil {
+				hits++
+			}
+		}
+		if hits != 1 {
+			t.Fatalf("Select %d: t1 shown in %d tabs, want 1", i+1, hits)
+		}
+		if got := st.Layout.Tabs[1].Root.Pane.Address; got != "t2" {
+			t.Fatalf("Select %d: tabB now shows %q, want t2 (untouched)", i+1, got)
+		}
 	}
 }
 
