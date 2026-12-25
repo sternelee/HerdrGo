@@ -1,3 +1,4 @@
 .nsgo/
 dist/
 .rpi
+__pycache__/
