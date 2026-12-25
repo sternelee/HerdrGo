@@ -16,6 +16,7 @@ func TestAgentBrandGlyphs(t *testing.T) {
 		"opencode":    glyphOpenCode,
 		"amp":         glyphAmp,
 		"grok":        glyphGrok,
+		"gemini":      glyphGemini,
 	}
 	for name, want := range cases {
 		if got := programOf(name).Glyph(); got != want {

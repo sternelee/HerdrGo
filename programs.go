@@ -79,7 +79,7 @@ var programs = map[string]program{
 	"claude-code": {Name: "Claude Code", Glyph: glyphOf(glyphClaude), Agent: true},
 	"codex":       {Name: "Codex", Glyph: glyphOf(glyphCodex), Agent: true},
 	"pi":          {Name: "Pi", Glyph: glyphOf(glyphPi), Agent: true},
-	"gemini":      {Name: "Gemini", Glyph: lucide.Bot, Agent: true},
+	"gemini":      {Name: "Gemini", Glyph: glyphOf(glyphGemini), Agent: true},
 	"opencode":    {Name: "opencode", Glyph: glyphOf(glyphOpenCode), Agent: true},
 	"aider":       {Name: "Aider", Glyph: lucide.Bot, Agent: true},
 	"amp":         {Name: "Amp", Glyph: glyphOf(glyphAmp), Agent: true},
