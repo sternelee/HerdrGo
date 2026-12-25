@@ -428,28 +428,29 @@ func (s *Store) startAttach(address string) {
 			stream.Attach(2, address, c, r)
 		},
 		OnChannel: func(channel uint32, t hc.Terminal) {
-			att.mu.Lock()
-			if att.closed {
-				att.mu.Unlock()
-				return
-			}
-			att.channel = channel
-			att.closed = false
-			att.mu.Unlock()
+			// Answers and credits need the channel before the engine runs this
+			// closure; the attach reports "attached" once the engine applies
+			// focus, resize and the grid bump together.
 			att.conn.setChannel(channel)
 			s.post(func() {
 				if s.atts[address] != att {
 					return
 				}
 				att.mu.Lock()
-				stream, ch, closed := att.stream, att.channel, att.closed
-				att.mu.Unlock()
-				if closed || ch == 0 || stream == nil {
+				if att.closed {
+					att.mu.Unlock()
 					return
 				}
-				stream.Focus(ch, true)
+				att.channel = channel
+				att.closed = false
+				stream := att.stream
+				att.mu.Unlock()
+				if stream == nil {
+					return
+				}
+				stream.Focus(channel, true)
 				c, r := s.attachedSize(att)
-				stream.Resize(ch, uint16(c), uint16(r))
+				stream.Resize(channel, uint16(c), uint16(r))
 				// Adopt the core's size as the pane's until layout says
 				// otherwise.
 				if t.Cols > 0 && t.Rows > 0 && att.term != nil {

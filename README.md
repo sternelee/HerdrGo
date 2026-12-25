@@ -108,7 +108,6 @@ nsgo test                      # the UI, headless (HERDR_DEMO=1 stands in)
 | `remote.go` | the relay agent and the LAN endpoint, started at boot |
 | `internal/hc/` | herdr-core's protocol: socket discovery, JSON-RPC, the frame codec |
 | `internal/herd/` | the app's state as signals; the layout (tabs + splits); the transcript parser; the live attaches; the demo herd |
-| `internal/term/` | the terminal emulator: the VT parser, the cell grid, semantic colours, key encoding |
 | `theme.go`, `fonts.go`, `programs.go` | terminal palettes, the embedded font, program names and glyphs |
 | `keys.go`, `persist.go` | keys.json overrides; settings and layout persistence |
 | `internal/relay/` | the relay agent (outbound WSS, `wopen`↔core bridge, credit), the LAN bridge, pairing |
