@@ -54,6 +54,8 @@ type lookSettings struct {
 	TerminalFont  *string `json:"terminal_font,omitempty"`
 	ChatFont      *string `json:"chat_font,omitempty"`
 	SidebarMode   string  `json:"sidebar_mode,omitempty"`
+	RelayURL      string  `json:"relay_url,omitempty"`
+	RelayOn       bool    `json:"relay_on,omitempty"`
 }
 
 func loadSettings() lookSettings {
@@ -293,7 +295,8 @@ func itoaSafe(n int) string {
 // throttled (600 ms after a change), settings on change.
 func persistWorkspace(cx *core.Scope, store *herd.Store, theme *core.Signal[string],
 	termScale, chatScale, lineH, cellW *core.Signal[float32],
-	termFont, chatFont *core.Signal[string], sidebarMode *core.Signal[string]) {
+	termFont, chatFont *core.Signal[string], sidebarMode *core.Signal[string],
+	relayURL *core.Signal[string], relayOn *core.Signal[bool]) {
 	if !persistOn() {
 		return
 	}
@@ -315,9 +318,9 @@ func persistWorkspace(cx *core.Scope, store *herd.Store, theme *core.Signal[stri
 	})
 	core.Watch(cx, func() int {
 		h := fnv.New32a()
-		_, _ = h.Write([]byte(fmt.Sprintf("%s|%g|%g|%g|%g|%s|%s|%s",
+		_, _ = h.Write([]byte(fmt.Sprintf("%s|%g|%g|%g|%g|%s|%s|%s|%s|%t",
 			theme.Get(), termScale.Get(), chatScale.Get(), lineH.Get(), cellW.Get(),
-			termFont.Get(), chatFont.Get(), sidebarMode.Get())))
+			termFont.Get(), chatFont.Get(), sidebarMode.Get(), relayURL.Get(), relayOn.Get())))
 		return int(h.Sum32())
 	}, func(int) {
 		tf, cf := termFont.Get(), chatFont.Get()
@@ -330,6 +333,8 @@ func persistWorkspace(cx *core.Scope, store *herd.Store, theme *core.Signal[stri
 			TerminalFont:  &tf,
 			ChatFont:      &cf,
 			SidebarMode:   sidebarMode.Get(),
+			RelayURL:      relayURL.Get(),
+			RelayOn:       relayOn.Get(),
 		})
 	})
 }

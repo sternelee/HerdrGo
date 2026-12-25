@@ -101,7 +101,13 @@ func Root(cx *core.Scope) core.Node {
 	store := herd.NewStore(cx)
 	store.SavedTabs, store.SavedActive = loadTabs()
 	store.Connect()
-	go startRemote()
+	// Relay sync is opt-in: it runs only with a server address set and the
+	// switch turned on.
+	relayURL := core.NewSignal(cx, strings.TrimSpace(saved.RelayURL))
+	relayOn := core.NewSignal(cx, saved.RelayOn && strings.TrimSpace(saved.RelayURL) != "")
+	if relayOn.Get() {
+		go startRemote(relayURL.Get())
+	}
 	draft := core.NewSignal(cx, "")
 	themeName := saved.Theme
 	if themeName == "" {
@@ -137,7 +143,7 @@ func Root(cx *core.Scope) core.Node {
 			store.Select(rest)
 		}
 	})
-	persistWorkspace(cx, store, theme, termScale, chatScale, lineMul, cellMul, termFont, chatFont, sidebarMode)
+	persistWorkspace(cx, store, theme, termScale, chatScale, lineMul, cellMul, termFont, chatFont, sidebarMode, relayURL, relayOn)
 	renameOpen := core.NewSignal(cx, false)
 	renameDraft := core.NewSignal(cx, "")
 	renameCtl = &renameState{open: renameOpen, draft: renameDraft}
@@ -187,7 +193,7 @@ func Root(cx *core.Scope) core.Node {
 	return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
 		shell,
 		peekOverlay(cx, store, theme, look),
-		settingsSheet(cx, theme, settingsOpen, termScale, chatScale, lineMul, cellMul, termFont, chatFont),
+		settingsSheet(cx, theme, settingsOpen, termScale, chatScale, lineMul, cellMul, termFont, chatFont, relayURL, relayOn),
 		renameSheet(cx, store, renameOpen, renameDraft),
 		machineSheet(cx, store, addMachineOpen, machineTarget, machineName),
 		palette(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, termScale, addMachineOpen),
@@ -980,7 +986,8 @@ func renameSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], dra
 // and the chat transcript.
 func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal[bool],
 	termScale, chatScale, lineMul, cellMul *core.Signal[float32],
-	termFont, chatFont *core.Signal[string]) core.Node {
+	termFont, chatFont *core.Signal[string],
+	relayURL *core.Signal[string], relayOn *core.Signal[bool]) core.Node {
 	opts := make([]ui.Option[string], 0, len(uiThemeNames()))
 	for _, name := range uiThemeNames() {
 		opts = append(opts, ui.Option[string]{Value: name, Label: name})
@@ -1044,6 +1051,49 @@ func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal
 			fontRow("Chat font", "chat-font-select", fontOpts, chatFont),
 			heading("Chat text size"),
 			lookRow(cx, chatScale, "chat-scale", "Chat text size", func() { adjustScale(chatScale, -0.1) }, func() { adjustScale(chatScale, 0.1) }),
+			heading("Relay"),
+			core.Text{
+				Content: "Sync this herd with phones and the web through a relay server. Nothing dials out until a server address is set and relay sync is turned on.",
+				Style:   core.Style{FontSize: 12, Color: c.Muted()},
+			},
+			ui.Input{
+				Label:       "Relay server address",
+				Placeholder: "wss://herdr.leeapp.dev",
+				Value:       relayURL.Get,
+				OnChange: func(v string) {
+					relayURL.Set(v)
+					if relayOn.Get() {
+						if strings.TrimSpace(v) == "" {
+							relayOn.Set(false)
+							stopRemote()
+						} else {
+							go startRemote(v)
+						}
+					}
+				},
+				TestID: "relay-url",
+			},
+			hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+				ui.ToggleButton{
+					Text: "Relay sync", Label: "Enable relay sync",
+					On:       func() bool { return relayOn.Get() },
+					OnChange: func(on bool) { setRelay(relayURL, relayOn, on) },
+					TestID:   "relay-toggle",
+				},
+				core.Text{
+					ContentFunc: func() string {
+						switch {
+						case relayOn.Get():
+							return "Relay sync is on"
+						case strings.TrimSpace(relayURL.Get()) == "":
+							return "Set a server address first"
+						}
+						return "Relay sync is off"
+					},
+					Style:  core.Style{FontSize: 12, Color: c.Muted()},
+					TestID: "relay-state",
+				},
+			}),
 		},
 	}
 }
