@@ -97,7 +97,7 @@ func TestPaletteChangesTheme(t *testing.T) {
 	app.Press("text:Theme: Ink")
 	app.Settle()
 	// The sheet's picker now reads Ink when opened.
-	app.Press("id:theme-button")
+	app.Press("id:settings-button")
 	app.Settle()
 	texts := strings.Join(app.Texts(), " ")
 	if !strings.Contains(texts, "Ink") {
@@ -120,7 +120,7 @@ var _ = nsgotest.Start
 // Text size: the settings sheet's +/- buttons and the mod+= shortcut.
 func TestTextSize(t *testing.T) {
 	app := startDemo(t)
-	app.Press("id:theme-button")
+	app.Press("id:settings-button")
 	app.Settle()
 	if v := app.Find("id:scale-value").Text; v != "100%" {
 		t.Fatalf("scale starts at %q", v)
@@ -318,7 +318,7 @@ func TestOrderWorkers(t *testing.T) {
 // The Look line-height and cell-width steppers change their percentages.
 func TestLookSettings(t *testing.T) {
 	app := startDemo(t)
-	app.Press("id:theme-button")
+	app.Press("id:settings-button")
 	app.Settle()
 	if v := app.Find("id:line-value").Text; v != "100%" {
 		t.Fatalf("line height starts at %q", v)

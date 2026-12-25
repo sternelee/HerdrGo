@@ -10,6 +10,7 @@ import (
 	"sternelee/herdr-go/internal/herd"
 
 	"github.com/nsgo-dev/nsgo"
+	"github.com/nsgo-dev/nsgo/base"
 	baseterm "github.com/nsgo-dev/nsgo/base/terminal"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
@@ -327,11 +328,6 @@ func headerRow(cx *core.Scope, store *herd.Store, draft *core.Signal[string], se
 			Icon: lucide.Plus, Label: "New agent", Variant: ui.ButtonGhost,
 			Text: label("New"), TestID: "new-agent",
 			OnPress: func() { store.NewAgent("shell", "") },
-		},
-		ui.Button{
-			Icon: lucide.Palette, Label: "Theme", Variant: ui.ButtonGhost,
-			Text: label("Theme"), TestID: "theme-button",
-			OnPress: func() { settingsOpen.Set(true) },
 		},
 	})
 }
@@ -1007,11 +1003,14 @@ func settingsSheet(cx *core.Scope, theme *core.Signal[string], open *core.Signal
 			},
 		})
 	}
-	return ui.Sheet{
-		Open:    open.Get,
-		OnClose: func() { open.Set(false) },
-		Label:   "Settings",
-		TestID:  "settings-sheet",
+	// A dialog: on a desktop a centred modal over the dimmed app, on a
+	// phone the same content as a sheet from the bottom.
+	return ui.Dialog{
+		Open:         open.Get,
+		OnOpenChange: func(on bool, _ base.Reason) { open.Set(on) },
+		Title:        "Settings",
+		Label:        "Settings",
+		TestID:       "settings-dialog",
 		Children: []core.Node{
 			heading("Terminal theme"),
 			ui.Select[string]{

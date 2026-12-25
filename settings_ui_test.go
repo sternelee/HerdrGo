@@ -16,7 +16,7 @@ func TestSidebarFooterSettings(t *testing.T) {
 	}
 	app.Press("id:settings-button")
 	app.Settle()
-	if !app.Exists("id:settings-sheet") && !app.Exists("id:theme-select") {
+	if !app.Exists("id:settings-dialog") && !app.Exists("id:theme-select") {
 		t.Fatal("the footer settings button did not open the sheet")
 	}
 	texts := strings.Join(app.Texts(), " ")
@@ -25,13 +25,16 @@ func TestSidebarFooterSettings(t *testing.T) {
 			t.Fatalf("settings sheet is missing %q: %s", want, texts)
 		}
 	}
-	// The header's existing Theme button still opens Settings.
+	// The header's Theme button is gone: the sidebar gear is the one entry.
 	app.Key("escape")
 	app.Settle()
-	app.Press("id:theme-button")
+	if app.Exists("id:theme-button") {
+		t.Fatal("the header Theme button should be gone")
+	}
+	app.Press("id:settings-button")
 	app.Settle()
-	if !app.Exists("id:settings-sheet") && !app.Exists("id:theme-select") {
-		t.Fatal("the header theme button stopped opening Settings")
+	if !app.Exists("id:settings-dialog") && !app.Exists("id:theme-select") {
+		t.Fatal("the sidebar settings button did not reopen Settings")
 	}
 }
 

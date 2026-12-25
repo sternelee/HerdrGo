@@ -65,9 +65,9 @@ func TestSettingsOpensThemePicker(t *testing.T) {
 	t.Setenv("HERDR_RELAY", "off")
 	t.Setenv("HERDR_LAN", "off")
 	app := startDemo(t)
-	app.Press("role:button Theme")
+	app.Press("id:settings-button")
 	app.Settle()
-	if !app.Exists("id:settings-sheet") {
+	if !app.Exists("id:settings-dialog") {
 		// The sheet may render in place; look for its select either way.
 		if !app.Exists("id:theme-select") {
 			t.Fatal("the settings sheet did not open")
