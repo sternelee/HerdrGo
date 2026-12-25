@@ -75,13 +75,15 @@ var tileColors = map[string][2]uint32{
 }
 
 var programs = map[string]program{
-	"claude":   {Name: "Claude Code", Glyph: lucide.Bot, Agent: true},
-	"codex":    {Name: "Codex", Glyph: lucide.Bot, Agent: true},
-	"pi":       {Name: "Pi", Glyph: lucide.Bot, Agent: true},
-	"gemini":   {Name: "Gemini", Glyph: lucide.Bot, Agent: true},
-	"opencode": {Name: "opencode", Glyph: lucide.Bot, Agent: true},
-	"aider":    {Name: "Aider", Glyph: lucide.Bot, Agent: true},
-	"amp":      {Name: "Amp", Glyph: lucide.Bot, Agent: true},
+	"claude":      {Name: "Claude Code", Glyph: glyphOf(glyphClaude), Agent: true},
+	"claude-code": {Name: "Claude Code", Glyph: glyphOf(glyphClaude), Agent: true},
+	"codex":       {Name: "Codex", Glyph: glyphOf(glyphCodex), Agent: true},
+	"pi":          {Name: "Pi", Glyph: glyphOf(glyphPi), Agent: true},
+	"gemini":      {Name: "Gemini", Glyph: lucide.Bot, Agent: true},
+	"opencode":    {Name: "opencode", Glyph: glyphOf(glyphOpenCode), Agent: true},
+	"aider":       {Name: "Aider", Glyph: lucide.Bot, Agent: true},
+	"amp":         {Name: "Amp", Glyph: glyphOf(glyphAmp), Agent: true},
+	"grok":        {Name: "Grok", Glyph: glyphOf(glyphGrok), Agent: true},
 
 	"node":      {Name: "Node", Glyph: lucide.Code},
 	"bun":       {Name: "Bun", Glyph: lucide.Code},
