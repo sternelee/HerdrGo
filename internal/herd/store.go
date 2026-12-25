@@ -535,6 +535,9 @@ func (s *Store) CloseTab(i int) {
 // focused terminal's folder and shows it when it appears (herdr-app's
 // behaviour); the demo picks the next free fake terminal instead.
 func (s *Store) NewTab() {
+	// Read the folder before the new tab's empty pane takes the focus:
+	// after it, there is no terminal left to inherit one from.
+	folder := s.folderFor()
 	t := s.Layout.NewTab()
 	if t == nil {
 		return
@@ -556,7 +559,7 @@ func (s *Store) NewTab() {
 	}
 	s.syncPanes()
 	s.layoutChanged(nil)
-	s.spawnShell(panes[0].ID)
+	s.spawnShellAt(panes[0].ID, folder)
 }
 
 // ApplyLayoutPreset rebuilds the active tab with a built-in layout
@@ -886,7 +889,7 @@ func (s *Store) NewAgent(name, cwd string) {
 		return
 	}
 	if cwd == "" {
-		cwd = s.inheritCwd()
+		cwd = s.folderFor()
 	}
 	// Where the new terminal shows up once the core reports it: the
 	// focused pane when it is empty, else the focused pane takes it.
@@ -955,13 +958,16 @@ func (s *Store) launchFailed(errText, kind string) {
 
 // spawnShell starts a shell for a fresh tab pane in the focused folder.
 func (s *Store) spawnShell(paneID string) {
+	s.spawnShellAt(paneID, s.folderFor())
+}
+
+func (s *Store) spawnShellAt(paneID, cwd string) {
 	s.mu.Lock()
 	c := s.client
 	s.mu.Unlock()
 	if c == nil {
 		return
 	}
-	cwd := s.inheritCwd()
 	s.pendingPane = paneID
 	s.pendingOpen = false
 	s.armPendingExpiry()
@@ -1015,6 +1021,53 @@ func (s *Store) inheritCwd() string {
 		}
 		if t.ForegroundCwd != "" {
 			return t.ForegroundCwd
+		}
+	}
+	return ""
+}
+
+// folderFor is the folder a new terminal starts in: the focused pane's,
+// else a live terminal's, else our space's folder in the shared document,
+// else home. It is never empty, so terminal.run never leaves the core to
+// start the shell in its own working directory, "/".
+func (s *Store) folderFor() string {
+	if d := s.inheritCwd(); d != "" {
+		return d
+	}
+	for _, t := range s.Terminals.Get() {
+		if !t.Live() {
+			continue
+		}
+		if t.Cwd != "" {
+			return t.Cwd
+		}
+		if t.Foreground != nil && t.Foreground.Cwd != "" {
+			return t.Foreground.Cwd
+		}
+		if t.ForegroundCwd != "" {
+			return t.ForegroundCwd
+		}
+	}
+	if d := s.spaceDocFolder(); d != "" {
+		return d
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return home
+	}
+	return ""
+}
+
+// spaceDocFolder is the folder of HerdrGo's own space in the shared
+// document.
+func (s *Store) spaceDocFolder() string {
+	own := s.ownSpaceID()
+	for _, raw := range s.docSpaces {
+		var sp docSpace
+		if json.Unmarshal(raw, &sp) != nil {
+			continue
+		}
+		if sp.ID == own && sp.Folder != "" {
+			return sp.Folder
 		}
 	}
 	return ""
