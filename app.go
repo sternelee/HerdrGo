@@ -1071,6 +1071,17 @@ func renameSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], dra
 	}
 }
 
+// mobileHostless reports whether this device is a phone (Android or iOS),
+// which cannot host a herdr-core of its own: the desktop-only Relay
+// section is hidden there and only Connect to a desktop shows.
+func mobileHostless(cx *core.Scope) bool {
+	switch cx.Env().OS() {
+	case core.OSAndroid, core.OSIOS:
+		return true
+	}
+	return false
+}
+
 // settingsSheet picks the theme, fonts and text sizes for the terminal
 // and the chat transcript.
 func settingsSheet(cx *core.Scope, store *herd.Store, theme *core.Signal[string], open *core.Signal[bool],
@@ -1177,158 +1188,165 @@ func settingsSheet(cx *core.Scope, store *herd.Store, theme *core.Signal[string]
 		fontRow("Chat font", "chat-font-select", fontOpts, chatFont),
 		heading("Chat text size"),
 		lookRow(cx, chatScale, "chat-scale", "Chat text size", func() { adjustScale(chatScale, -0.1) }, func() { adjustScale(chatScale, 0.1) }),
-		heading("Relay"),
-		core.Text{
-			Content: "Sync this herd with phones and the web through a relay server. Nothing dials out until a server address is set and relay sync is turned on.",
-			Style:   core.Style{FontSize: 12, Color: c.Muted()},
-		},
-		ui.Input{
-			Label:       "Relay server address",
-			Placeholder: "wss://herdr.leeapp.dev",
-			Value:       relayURL.Get,
-			OnChange: func(v string) {
-				trimmed := strings.TrimSpace(v)
-				// Only a complete pasted link (…/c/<code>/nano) is adopted:
-				// a link typed a key at a time is not taken mid-way.
-				if strings.HasSuffix(trimmed, "/nano") {
-					if _, err := relay.PhoneLink(trimmed); err == nil {
-						// A phone link pasted here belongs in Connect to a
-						// desktop above: take it as the desktop link.
-						phoneLink.Set(trimmed)
-						relayURL.Set("")
-						if relayOn.Get() {
+	}
+	// The desktop Relay section (run an agent, show the mobile connect
+	// link) belongs on a computer: a phone has no local core to share, so
+	// it only offers Connect to a desktop.
+	if mobileHostless(cx) == false {
+		sections = append(sections, []core.Node{
+			heading("Relay"),
+			core.Text{
+				Content: "Sync this herd with phones and the web through a relay server. Nothing dials out until a server address is set and relay sync is turned on.",
+				Style:   core.Style{FontSize: 12, Color: c.Muted()},
+			},
+			ui.Input{
+				Label:       "Relay server address",
+				Placeholder: "wss://herdr.leeapp.dev",
+				Value:       relayURL.Get,
+				OnChange: func(v string) {
+					trimmed := strings.TrimSpace(v)
+					// Only a complete pasted link (…/c/<code>/nano) is adopted:
+					// a link typed a key at a time is not taken mid-way.
+					if strings.HasSuffix(trimmed, "/nano") {
+						if _, err := relay.PhoneLink(trimmed); err == nil {
+							// A phone link pasted here belongs in Connect to a
+							// desktop above: take it as the desktop link.
+							phoneLink.Set(trimmed)
+							relayURL.Set("")
+							if relayOn.Get() {
+								relayOn.Set(false)
+								if remote != nil {
+									remote.Sync("", false)
+								}
+							}
+							if saveNow != nil {
+								saveNow()
+							}
+							return
+						}
+					}
+					relayURL.Set(v)
+					if relayOn.Get() {
+						if validRelayURL(v) {
+							if remote != nil {
+								remote.Sync(v, true)
+							}
+						} else {
 							relayOn.Set(false)
 							if remote != nil {
-								remote.Sync("", false)
+								remote.Sync(v, false)
 							}
 						}
-						if saveNow != nil {
-							saveNow()
-						}
-						return
 					}
-				}
-				relayURL.Set(v)
-				if relayOn.Get() {
-					if validRelayURL(v) {
-						if remote != nil {
-							remote.Sync(v, true)
-						}
-					} else {
-						relayOn.Set(false)
-						if remote != nil {
-							remote.Sync(v, false)
-						}
-					}
-				}
-				if saveNow != nil {
-					saveNow()
-				}
-			},
-			TestID: "relay-url",
-		},
-		hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
-			ui.Button{
-				TextFunc: func() string {
-					if relayOn.Get() {
-						return "Disable relay"
-					}
-					return "Enable relay"
-				},
-				LabelFunc: func() string {
-					if relayOn.Get() {
-						return "Disable relay"
-					}
-					return "Enable relay"
-				},
-				Variant: ui.ButtonSecondary,
-				Disabled: func() bool {
-					return strings.TrimSpace(relayURL.Get()) == ""
-				},
-				OnPress: func() {
-					if relayOn.Get() {
-						relayOn.Set(false)
-						if remote != nil {
-							remote.Sync(relayURL.Get(), false)
-						}
-						if saveNow != nil {
-							saveNow()
-						}
-						return
-					}
-					url := normalizeRelayURL(relayURL.Get())
-					if !validRelayURL(url) {
-						relayOn.Set(false)
-						if remote != nil {
-							remote.Sync(url, false)
-						}
-						if saveNow != nil {
-							saveNow()
-						}
-						return
-					}
-					relayOn.Set(true)
 					if saveNow != nil {
 						saveNow()
 					}
-					if remote != nil {
-						remote.Sync(url, true)
-					}
 				},
-				TestID: "relay-toggle",
+				TestID: "relay-url",
 			},
-			core.Text{
-				ContentFunc: func() string {
-					url := normalizeRelayURL(relayURL.Get())
-					switch {
-					case relay.IsPhoneLink(url):
-						return "That is a mobile connect link — paste it under Connect to a desktop above"
-					case url != "" && !validRelayURL(url):
-						return "Invalid address — must start with ws:// or wss://"
-					case relayOn.Get():
-						return "On · " + url + " — Relay sync is on"
-					case url == "":
-						return "Off — Set a server address"
-					default:
-						return "Off"
-					}
+			hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+				ui.Button{
+					TextFunc: func() string {
+						if relayOn.Get() {
+							return "Disable relay"
+						}
+						return "Enable relay"
+					},
+					LabelFunc: func() string {
+						if relayOn.Get() {
+							return "Disable relay"
+						}
+						return "Enable relay"
+					},
+					Variant: ui.ButtonSecondary,
+					Disabled: func() bool {
+						return strings.TrimSpace(relayURL.Get()) == ""
+					},
+					OnPress: func() {
+						if relayOn.Get() {
+							relayOn.Set(false)
+							if remote != nil {
+								remote.Sync(relayURL.Get(), false)
+							}
+							if saveNow != nil {
+								saveNow()
+							}
+							return
+						}
+						url := normalizeRelayURL(relayURL.Get())
+						if !validRelayURL(url) {
+							relayOn.Set(false)
+							if remote != nil {
+								remote.Sync(url, false)
+							}
+							if saveNow != nil {
+								saveNow()
+							}
+							return
+						}
+						relayOn.Set(true)
+						if saveNow != nil {
+							saveNow()
+						}
+						if remote != nil {
+							remote.Sync(url, true)
+						}
+					},
+					TestID: "relay-toggle",
 				},
-				Style:  core.Style{FontSize: 12, Color: c.Muted()},
-				TestID: "relay-status",
-			},
-		}),
-		core.Dynamic(func(cx *core.Scope) core.Node {
-			link := relayLink.Get()
-			if link == "" {
-				return core.View{Style: core.Style{Height: core.Pt(0)}}
-			}
-			copyLabel := "Copy"
-			if relayCopied.Get() {
-				copyLabel = "Copied"
-			}
-			return core.View{Style: core.Style{Gap: 4}, Children: []core.Node{
-				core.Text{Content: "Mobile connect link", Style: core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
-				hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
-					core.View{Selectable: true, Style: core.Style{FlexGrow: 1}, Children: []core.Node{
-						core.Text{Content: link, Style: core.Style{FontSize: 12, Color: c.Text()}, TestID: "relay-link"},
-					}},
-					ui.Button{Text: copyLabel, Label: "Copy mobile connect link", Variant: ui.ButtonSecondary, Size: ui.SizeSmall,
-						TestID: "relay-copy", OnPress: func() {
-							copyTextToClipboard(cx, link)
-							relayCopied.Set(true)
-							// Armed under rootCx.Run: a Dynamic's own owner is
-							// replaced when the label flips, which would stop
-							// the timer before it fires.
-							rootCx.Run(func() {
-								rootCx.AfterFunc(1500*time.Millisecond, func() {
-									rootCx.Post(func() { relayCopied.Set(false) })
-								})
-							})
+				core.Text{
+					ContentFunc: func() string {
+						url := normalizeRelayURL(relayURL.Get())
+						switch {
+						case relay.IsPhoneLink(url):
+							return "That is a mobile connect link — paste it under Connect to a desktop above"
+						case url != "" && !validRelayURL(url):
+							return "Invalid address — must start with ws:// or wss://"
+						case relayOn.Get():
+							return "On · " + url + " — Relay sync is on"
+						case url == "":
+							return "Off — Set a server address"
+						default:
+							return "Off"
+						}
+					},
+					Style:  core.Style{FontSize: 12, Color: c.Muted()},
+					TestID: "relay-status",
+				},
+			}),
+			core.Dynamic(func(cx *core.Scope) core.Node {
+				link := relayLink.Get()
+				if link == "" {
+					return core.View{Style: core.Style{Height: core.Pt(0)}}
+				}
+				copyLabel := "Copy"
+				if relayCopied.Get() {
+					copyLabel = "Copied"
+				}
+				return core.View{Style: core.Style{Gap: 4}, Children: []core.Node{
+					core.Text{Content: "Mobile connect link", Style: core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+					hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+						core.View{Selectable: true, Style: core.Style{FlexGrow: 1}, Children: []core.Node{
+							core.Text{Content: link, Style: core.Style{FontSize: 12, Color: c.Text()}, TestID: "relay-link"},
 						}},
-				}),
-				core.Text{Content: "On the phone's HerdrGo: Settings → Connect to a desktop → paste this link → Connect.", Style: core.Style{FontSize: 11, Color: c.Muted()}},
-			}}
-		}),
+						ui.Button{Text: copyLabel, Label: "Copy mobile connect link", Variant: ui.ButtonSecondary, Size: ui.SizeSmall,
+							TestID: "relay-copy", OnPress: func() {
+								copyTextToClipboard(cx, link)
+								relayCopied.Set(true)
+								// Armed under rootCx.Run: a Dynamic's own owner is
+								// replaced when the label flips, which would stop
+								// the timer before it fires.
+								rootCx.Run(func() {
+									rootCx.AfterFunc(1500*time.Millisecond, func() {
+										rootCx.Post(func() { relayCopied.Set(false) })
+									})
+								})
+							}},
+					}),
+					core.Text{Content: "On the phone's HerdrGo: Settings → Connect to a desktop → paste this link → Connect.", Style: core.Style{FontSize: 11, Color: c.Muted()}},
+				}}
+			}),
+		}...)
 	}
 	// The settings are taller than a phone's window: the scroll keeps every
 	// section reachable there (and scrolls inside the dialog on desktops).

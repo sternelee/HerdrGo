@@ -24,6 +24,7 @@ import (
 	"sternelee/herdr-go/internal/relay"
 
 	"github.com/coder/websocket"
+	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 )
 
@@ -549,4 +550,42 @@ func TestLivePhoneRelayUI(t *testing.T) {
 		return strings.TrimSpace(screenTextNow(app, addr)) != ""
 	})
 	t.Logf("screen: %.200q", screenTextNow(app, addr))
+}
+
+// On a phone the Settings dialog has Connect to a desktop but no desktop
+// Relay section: a phone cannot host a core, so those controls only
+// confuse (the Mobile connect link belongs to the desktop's Settings).
+func TestMobileSettingsHideDesktopRelay(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	app := nsgotest.Start(t, Root, nsgotest.Environment(core.Environment{OS: core.OSAndroid, Idiom: core.IdiomPhone}))
+	app.Press("id:settings-button")
+	app.Settle()
+	if !app.Exists("id:phone-link") || !app.Exists("id:phone-connect") {
+		t.Fatal("Connect to a desktop is missing on a phone")
+	}
+	for _, id := range []string{"relay-url", "relay-toggle", "relay-status"} {
+		if app.Exists("id:" + id) {
+			t.Fatalf("desktop relay control %s is shown on a phone", id)
+		}
+	}
+}
+
+// A desktop still has the Relay section beside Connect to a desktop.
+func TestDesktopSettingsKeepRelay(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	app := nsgotest.Start(t, Root, nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	app.Press("id:settings-button")
+	app.Settle()
+	if !app.Exists("id:relay-url") || !app.Exists("id:relay-toggle") {
+		t.Fatal("the desktop Relay section is missing on a desktop")
+	}
+	if !app.Exists("id:phone-link") {
+		t.Fatal("Connect to a desktop is missing on a desktop")
+	}
 }
