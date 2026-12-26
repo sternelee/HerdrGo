@@ -14,7 +14,7 @@ func TestRelaySettingsNeedAnAddress(t *testing.T) {
 	t.Setenv("HERDR_CONFIG_DIR", t.TempDir())
 	app := startDemo(t)
 	app.Press("id:settings-button")
-	app.Settle()
+	relaySection(app)
 	if !app.Exists("id:relay-url") || !app.Exists("id:relay-toggle") {
 		t.Fatal("relay controls are missing from Settings")
 	}
@@ -54,7 +54,7 @@ func TestRelayLinkIsSelectableAndCopyable(t *testing.T) {
 	t.Setenv("HERDR_CONFIG_DIR", t.TempDir())
 	app := startDemo(t)
 	app.Press("id:settings-button")
-	app.Settle()
+	relaySection(app)
 	app.Type("id:relay-url", "wss://relay.example.test")
 	app.Settle()
 	app.Press("id:relay-toggle")

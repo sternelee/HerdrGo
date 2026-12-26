@@ -27,6 +27,10 @@ type attachState struct {
 
 	term *terminal.Terminal
 	conn *attachConn
+	// attachCols/Rows is the size the terminal.attach request carried
+	// (from OnFramed): the channel opens at that size, and the terminal's
+	// own later resize sends a Resize frame for the new size.
+	attachCols, attachRows int
 	// viewSized is set once the mounted terminal view has reported its own
 	// grid size (GridResized); from then on GridSize must not override it.
 	viewSized bool
@@ -446,20 +450,25 @@ func (s *Store) startAttach(address string) {
 		s.paint(att)
 		return
 	}
-	sock, exe := hc.SocketPath(), hc.FindHc()
-	if sock == "" && exe == "" {
+	// The local core, or the phone link the store dials.
+	open := s.opener()
+	if open == nil {
 		att.conn.push(demoOutput(""))
 		s.paint(att)
 		return
 	}
 	var stream *hc.Stream
-	var attachCols, attachRows int
-	stream, err = hc.DialStream(sock, exe, hc.StreamHandler{
+	h := hc.StreamHandler{
 		ManualCredit: true,
 		OnFramed: func() {
 			c, r := s.attachedSize(att)
-			attachCols, attachRows = c, r
-			stream.Attach(2, address, c, r)
+			att.mu.Lock()
+			att.attachCols, att.attachRows = c, r
+			st := att.stream
+			att.mu.Unlock()
+			if st != nil {
+				st.Attach(2, address, c, r)
+			}
 		},
 		OnChannel: func(channel uint32, t hc.Terminal) {
 			// Answers and credits need the channel before the engine runs this
@@ -483,7 +492,7 @@ func (s *Store) startAttach(address string) {
 					return
 				}
 				stream.Focus(channel, true)
-				c, r := attachCols, attachRows
+				c, r := att.attachCols, att.attachRows
 				if c <= 0 || r <= 0 {
 					c, r = s.attachedSize(att)
 				}
@@ -528,7 +537,25 @@ func (s *Store) startAttach(address string) {
 		OnClose: func(why string) {
 			s.post(func() { s.attachLost(att) })
 		},
-	})
+	}
+	if s.RemoteLink() != "" {
+		// A phone link dials over the network: never block the engine
+		// goroutine on it.
+		go func() {
+			st, derr := hc.DialStreamOpener(open, h)
+			if derr != nil {
+				s.post(func() { s.attachLost(att) })
+				return
+			}
+			att.mu.Lock()
+			att.stream = st
+			att.mu.Unlock()
+			att.conn.setStream(st)
+			st.Hello()
+		}()
+		return
+	}
+	stream, err = hc.DialStreamOpener(open, h)
 	if err != nil {
 		att.conn.push(demoOutput(""))
 		s.paint(att)
@@ -541,6 +568,7 @@ func (s *Store) startAttach(address string) {
 	stream.Hello()
 }
 
+// attachedSize is the terminal's size at attach time.
 // attachedSize is the terminal's size at attach time.
 func (s *Store) attachedSize(att *attachState) (int, int) {
 	if att != nil && att.term != nil {

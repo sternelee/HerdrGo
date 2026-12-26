@@ -110,6 +110,11 @@ func normalizeRelayURL(s string) string {
 // validRelayURL reports whether s is a ws:// or wss:// address with a host.
 func validRelayURL(s string) bool {
 	s = normalizeRelayURL(s)
+	if relay.IsPhoneLink(s) {
+		// A phone link names a desktop's tunnel (/c/<code>/…), not a
+		// relay server this app dials out to.
+		return false
+	}
 	var rest string
 	switch {
 	case strings.HasPrefix(s, "wss://"):

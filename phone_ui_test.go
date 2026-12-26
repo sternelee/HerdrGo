@@ -1,0 +1,552 @@
+package main
+
+// A phone's whole path: the app dials HERDR_LINK (here a local WebSocket
+// server standing in for the relay and the desktop's core), lists the
+// desktop's terminals, attaches one's screen, and sends typing back. The
+// server speaks herdr-core's protocol over the WebSocket, the way the
+// desktop relay agent bridges its local core socket.
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"sternelee/herdr-go/internal/herd"
+	"sternelee/herdr-go/internal/relay"
+
+	"github.com/coder/websocket"
+	"github.com/nsgo-dev/nsgo/nsgotest"
+)
+
+type fakePhoneCore struct {
+	code string
+
+	mu      sync.Mutex
+	typed   []byte
+	attachN int
+	lists   int
+	conns   []*websocket.Conn
+}
+
+// dropAll closes every live link (a network drop or the desktop going
+// away), so the phone has to reconnect on its own.
+func (f *fakePhoneCore) dropAll() {
+	f.mu.Lock()
+	conns := f.conns
+	f.conns = nil
+	f.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close(websocket.StatusGoingAway, "drop")
+	}
+}
+
+// screenTextNow reads an attached terminal's screen on the engine
+// goroutine, where the emulator lives.
+func screenTextNow(app *nsgotest.App, address string) string {
+	ch := make(chan string, 1)
+	app.Post(func() {
+		if st := lastRootStore; st != nil {
+			if t := st.GridTerminal(address); t != nil {
+				ch <- t.Text()
+				return
+			}
+		}
+		ch <- ""
+	})
+	app.Settle()
+	select {
+	case s := <-ch:
+		return s
+	case <-time.After(time.Second):
+		return ""
+	}
+}
+
+func (f *fakePhoneCore) attached() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attachN
+}
+
+func (f *fakePhoneCore) typedBytes() []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]byte(nil), f.typed...)
+}
+
+func startFakePhoneCore(t *testing.T) (*fakePhoneCore, string) {
+	t.Helper()
+	f := &fakePhoneCore{code: relay.NewCode()}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/c/"+f.code+"/nano", f.serve)
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return f, "ws" + strings.TrimPrefix(srv.URL, "http") + "/c/" + f.code + "/nano"
+}
+
+func (f *fakePhoneCore) serve(w http.ResponseWriter, r *http.Request) {
+	ws, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "bye")
+	ws.SetReadLimit(64 << 20)
+	f.mu.Lock()
+	f.conns = append(f.conns, ws)
+	f.mu.Unlock()
+	st := &wsStream{ws: ws, ctx: r.Context()}
+	line, err := st.readLine()
+	if err != nil {
+		return
+	}
+	var hello struct {
+		ID     int64  `json:"id"`
+		Method string `json:"method"`
+		Params struct {
+			Framed bool `json:"framed"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(line, &hello) != nil || hello.Method != "hello" {
+		return
+	}
+	if hello.Params.Framed {
+		// The framed attach connection: one JSON line answer, then frames.
+		reply, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": hello.ID,
+			"result": map[string]any{"framed": true, "generation": 1}})
+		if st.write(append(reply, '\n')) != nil {
+			return
+		}
+		f.serveFramed(st)
+		return
+	}
+	if hello.ID != 0 {
+		st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": hello.ID,
+			"result": map[string]any{"framed": false, "generation": 1}})
+	}
+	f.servePlain(st)
+}
+
+func (f *fakePhoneCore) servePlain(st *wsStream) {
+	for {
+		line, err := st.readLine()
+		if err != nil {
+			return
+		}
+		var msg struct {
+			ID     int64           `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal(line, &msg) != nil || msg.Method == "" {
+			continue
+		}
+		switch msg.Method {
+		case "hello", "events.subscribe":
+			if msg.ID != 0 {
+				st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
+			}
+		case "terminal.list":
+			f.mu.Lock()
+			f.lists++
+			f.mu.Unlock()
+			st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{
+				"terminals": []any{map[string]any{
+					"address": "d1", "name": "claude", "agent": "claude", "cwd": "/repo",
+					"state": "live", "cols": 80, "rows": 24,
+					"status": map[string]any{"state": "working", "msg": "writing"},
+				}},
+				"machines": []any{},
+			}})
+		case "machine.list":
+			st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"machines": []any{}}})
+		case "doc.get":
+			st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID,
+				"error": map[string]any{"code": -32000, "message": "no doc"}})
+		case "terminal.read":
+			st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID,
+				"result": map[string]any{"text": "❯ hi\nworking"}})
+		default:
+			if msg.ID != 0 {
+				st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
+			}
+		}
+	}
+}
+
+func (f *fakePhoneCore) serveFramed(st *wsStream) {
+	for {
+		ch, kind, payload, err := st.readFrame()
+		if err != nil {
+			return
+		}
+		switch {
+		case ch == 0 && kind == 0:
+			var msg struct {
+				ID     int64  `json:"id"`
+				Method string `json:"method"`
+				Params struct {
+					Terminal string `json:"terminal"`
+					Cols     int    `json:"cols"`
+					Rows     int    `json:"rows"`
+				} `json:"params"`
+			}
+			if json.Unmarshal(payload, &msg) != nil {
+				continue
+			}
+			if msg.Method == "terminal.attach" {
+				f.mu.Lock()
+				f.attachN++
+				f.mu.Unlock()
+				res, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{
+					"channel": 1,
+					"terminal": map[string]any{
+						"address": msg.Params.Terminal, "state": "live",
+						"cols": msg.Params.Cols, "rows": msg.Params.Rows,
+					},
+				}})
+				st.writeFrame(0, 0, res)
+				// The first paint: what the program shows.
+				st.writeFrame(1, 0, []byte("\x1b[2J\x1b[Hphone screen ready\r\n$ "))
+			}
+		case ch == 1 && kind == 0:
+			// Typed bytes reach the desktop; echo them so the screen shows.
+			f.mu.Lock()
+			f.typed = append(f.typed, payload...)
+			f.mu.Unlock()
+			st.writeFrame(1, 0, payload)
+		}
+	}
+}
+
+// wsStream reads a byte stream off WebSocket messages, one or many.
+type wsStream struct {
+	ws  *websocket.Conn
+	ctx context.Context
+	buf []byte
+}
+
+func (s *wsStream) readMore() error {
+	_, data, err := s.ws.Read(s.ctx)
+	if err != nil {
+		return err
+	}
+	s.buf = append(s.buf, data...)
+	return nil
+}
+
+func (s *wsStream) readN(n int) ([]byte, error) {
+	for len(s.buf) < n {
+		if err := s.readMore(); err != nil {
+			return nil, err
+		}
+	}
+	out := append([]byte(nil), s.buf[:n]...)
+	s.buf = s.buf[n:]
+	return out, nil
+}
+
+func (s *wsStream) readLine() ([]byte, error) {
+	for {
+		if i := bytes.IndexByte(s.buf, '\n'); i >= 0 {
+			line := append([]byte(nil), s.buf[:i]...)
+			s.buf = s.buf[i+1:]
+			return line, nil
+		}
+		if err := s.readMore(); err != nil {
+			return nil, err
+		}
+	}
+}
+
+func (s *wsStream) readFrame() (uint32, byte, []byte, error) {
+	h, err := s.readN(9)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	ch := binary.LittleEndian.Uint32(h[0:4])
+	kind := h[4]
+	n := binary.LittleEndian.Uint32(h[5:9])
+	var payload []byte
+	if n > 0 {
+		payload, err = s.readN(int(n))
+		if err != nil {
+			return 0, 0, nil, err
+		}
+	}
+	return ch, kind, payload, nil
+}
+
+func (s *wsStream) write(b []byte) error {
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	defer cancel()
+	return s.ws.Write(ctx, websocket.MessageBinary, b)
+}
+
+func (s *wsStream) writeJSON(v any) {
+	b, _ := json.Marshal(v)
+	_ = s.write(append(b, '\n'))
+}
+
+func (s *wsStream) writeFrame(ch uint32, kind byte, payload []byte) {
+	h := make([]byte, 9)
+	binary.LittleEndian.PutUint32(h[0:4], ch)
+	h[4] = kind
+	binary.LittleEndian.PutUint32(h[5:9], uint32(len(payload)))
+	_ = s.write(h)
+	if len(payload) > 0 {
+		_ = s.write(payload)
+	}
+}
+
+// A phone with a desktop link: the herd lists over the link, the terminal
+// attaches through it, typing goes to the desktop and comes back, and
+// Settings reports the connection.
+func TestPhoneLinkEndToEnd(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	f, link := startFakePhoneCore(t)
+	t.Setenv("HERDR_LINK", link)
+
+	app := nsgotest.Start(t, Root)
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agent-d1") })
+	app.Press("id:agent-d1")
+	app.WaitUntil(5*time.Second, func() bool { return f.attached() > 0 })
+	// The terminal emulator's screen holds what the desktop painted.
+	app.WaitUntil(5*time.Second, func() bool {
+		return strings.Contains(screenTextNow(app, "d1"), "phone screen ready")
+	})
+
+	// Typing goes through the link to the desktop (the fake echoes it into
+	// the screen, which the emulator shows).
+	app.Key("x")
+	app.WaitUntil(5*time.Second, func() bool { return strings.Contains(string(f.typedBytes()), "x") })
+	app.WaitUntil(5*time.Second, func() bool {
+		return strings.Contains(screenTextNow(app, "d1"), "x")
+	})
+
+	// Settings shows the desktop link connected.
+	app.Press("role:button Machines and agents")
+	app.Settle()
+	app.Press("id:settings-button")
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:phone-link-status") })
+	if got := app.Find("id:phone-link-status").Text; !strings.Contains(got, "Connected to desktop") {
+		t.Fatalf("phone status = %q, want Connected to desktop", got)
+	}
+	if got := app.Find("id:phone-link").Text; got != link {
+		t.Fatalf("phone link field = %q, want %q", got, link)
+	}
+	// Disconnecting clears the link; connecting again with the link
+	// reconnects.
+	app.Press("id:phone-disconnect")
+	app.Settle()
+	if got := app.Find("id:phone-link-status").Text; !strings.Contains(got, "No desktop link") && !strings.Contains(got, "Not connected") {
+		t.Fatalf("after disconnect phone status = %q", got)
+	}
+	app.Press("id:phone-connect")
+	app.WaitUntil(5*time.Second, func() bool {
+		return strings.Contains(app.Find("id:phone-link-status").Text, "Connected to desktop")
+	})
+}
+
+// A phone link pasted into the desktop Relay server field is taken as the
+// desktop link instead of starting a relay agent at a nonsense address.
+func TestPhoneLinkPastedInRelayField(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	app := nsgotest.Start(t, Root)
+	app.Press("id:settings-button")
+	app.Settle()
+	app.Type("id:relay-url", "wss://herdr.leeapp.dev/c/"+relay.NewCode()+"/nano")
+	app.Settle()
+	// The phone field took it; the relay field is empty again.
+	if got := app.Find("id:phone-link").Text; !strings.Contains(got, "/c/") {
+		t.Fatalf("phone link field = %q, want the pasted link", got)
+	}
+	if got := app.Find("id:relay-url").Text; got != "" {
+		t.Fatalf("relay url = %q, want empty after adopting the phone link", got)
+	}
+}
+
+// A dropped link reconnects by itself: the herd comes back and the grid
+// re-attaches over a fresh link.
+func TestPhoneLinkReconnect(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	f, link := startFakePhoneCore(t)
+	t.Setenv("HERDR_LINK", link)
+
+	app := nsgotest.Start(t, Root)
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agent-d1") })
+	app.Press("id:agent-d1")
+	app.WaitUntil(5*time.Second, func() bool { return f.attached() > 0 })
+	first := f.attached()
+
+	f.dropAll()
+	// The reconnect brings the grid back on a fresh attach.
+	app.WaitUntil(8*time.Second, func() bool { return f.attached() > first })
+	app.WaitUntil(8*time.Second, func() bool {
+		return strings.Contains(screenTextNow(app, "d1"), "phone screen ready")
+	})
+	// And the Connection-lost banner goes away once it is back.
+	app.WaitUntil(5*time.Second, func() bool { return !app.Exists("id:conn-banner") })
+}
+
+// A desktop link saved in settings.json is used on the next launch, even
+// without HERDR_LINK.
+func TestPhoneLinkPersistsAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HERDR_CONFIG_DIR", dir)
+	t.Setenv("HERDR_PERSIST", "on")
+	t.Setenv("HERDR_DEMO", "")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	f, link := startFakePhoneCore(t)
+	t.Setenv("HERDR_LINK", link)
+
+	app := nsgotest.Start(t, Root)
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agent-d1") })
+	// Wait for settings.json to carry the link.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		b, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+		if err == nil && strings.Contains(string(b), link) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("phone_link not saved: %v %s", err, b)
+		}
+		app.Advance(100 * time.Millisecond)
+		app.Settle()
+	}
+
+	// Restart without HERDR_LINK: the saved link connects, lists the
+	// herd and attaches a terminal.
+	t.Setenv("HERDR_LINK", "")
+	before := f.attached()
+	app2 := nsgotest.Start(t, Root)
+	app2.WaitUntil(5*time.Second, func() bool { return app2.Exists("id:agent-d1") })
+	app2.Press("id:agent-d1")
+	app2.WaitUntil(5*time.Second, func() bool { return f.attached() > before })
+}
+
+// The phone flow a real user takes: the app opened in the demo (there is
+// no local core on a phone), the link is pasted in Settings and Connect
+// pressed; the real herd replaces the demo, and its terminals attach
+// through the link instead of drawing the demo screen.
+func TestPhoneLinkFromDemo(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	t.Setenv("HERDR_LINK", "")
+	noLocalCore(t)
+	f, link := startFakePhoneCore(t)
+
+	app := nsgotest.Start(t, Root)
+	// The demo herd stands in, with the hint banner to connect a desktop.
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agent-t1") })
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:conn-banner") })
+	// Open settings and connect with the link.
+	app.Press("id:settings-button")
+	app.Settle()
+	app.Type("id:phone-link", link)
+	app.Press("id:phone-connect")
+	app.WaitUntil(5*time.Second, func() bool {
+		return strings.Contains(app.Find("id:phone-link-status").Text, "Connected to desktop")
+	})
+	app.Key("escape")
+	app.Settle()
+	// The desktop's herd replaced the demo's.
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agent-d1") })
+	if app.Exists("id:agent-t1") {
+		t.Fatal("the demo terminal is still listed after connecting")
+	}
+	// Selecting it opens the grid and attaches through the link.
+	app.Press("id:agent-d1")
+	app.WaitUntil(5*time.Second, func() bool { return f.attached() > 0 })
+	app.WaitUntil(5*time.Second, func() bool {
+		return strings.Contains(screenTextNow(app, "d1"), "phone screen ready")
+	})
+}
+
+// noLocalCore hides this machine's herdr-core and hc from the test, the
+// way a phone has neither: the app has to start in the demo.
+func noLocalCore(t *testing.T) {
+	t.Helper()
+	t.Setenv("HC_SOCKET", "")
+	t.Setenv("HERDR_HC", "")
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	t.Setenv("PATH", t.TempDir())
+}
+
+// storeTerminalsNow reads the store's terminal list on the engine
+// goroutine.
+func storeTerminalsNow(app *nsgotest.App) []herd.Terminal {
+	ch := make(chan []herd.Terminal, 1)
+	app.Post(func() {
+		if st := lastRootStore; st != nil {
+			ch <- st.Terminals.Get()
+			return
+		}
+		ch <- nil
+	})
+	app.Settle()
+	select {
+	case ts := <-ch:
+		return ts
+	case <-time.After(2 * time.Second):
+		return nil
+	}
+}
+
+// The real thing: HERDR_LIVE_LINK=wss://herdr.leeapp.dev/c/<code>/nano
+// drives the app headless against the live relay and the desktop core.
+func TestLivePhoneRelayUI(t *testing.T) {
+	link := os.Getenv("HERDR_LIVE_LINK")
+	if link == "" {
+		t.Skip("HERDR_LIVE_LINK not set")
+	}
+	t.Setenv("HERDR_DEMO", "")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	t.Setenv("HERDR_LINK", link)
+
+	app := nsgotest.Start(t, Root)
+	var addr string
+	app.WaitUntil(20*time.Second, func() bool {
+		ts := storeTerminalsNow(app)
+		for _, term := range ts {
+			if term.Live() {
+				addr = term.Address
+				return true
+			}
+		}
+		return false
+	})
+	t.Logf("live terminal over the relay: %s", addr)
+	row := "id:agent-" + addr
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists(row) })
+	app.Press(row)
+	app.WaitUntil(20*time.Second, func() bool {
+		return strings.TrimSpace(screenTextNow(app, addr)) != ""
+	})
+	t.Logf("screen: %.200q", screenTextNow(app, addr))
+}

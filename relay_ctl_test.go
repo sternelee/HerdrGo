@@ -267,6 +267,15 @@ func TestRelayUrlWithoutOnDoesNotStart(t *testing.T) {
 	}
 }
 
+// relaySection scrolls the Settings dialog to its Relay section: the
+// desktop-link section above it pushes relay controls below the fold on a
+// phone-sized window.
+func relaySection(app *nsgotest.App) {
+	app.Settle()
+	app.ScrollIntoView("id:relay-toggle")
+	app.Settle()
+}
+
 // The empty URL disables the button; a valid URL turns relay sync on with
 // one agent, clicking again stops it, and an invalid URL never starts.
 func TestRelaySettingsToggle(t *testing.T) {
@@ -274,7 +283,7 @@ func TestRelaySettingsToggle(t *testing.T) {
 	dir := t.TempDir()
 	app := startRelayUI(t, false, dir)
 	app.Press("id:settings-button")
-	app.Settle()
+	relaySection(app)
 	if !app.Find("id:relay-toggle").Props.Disabled {
 		t.Fatal("relay toggle should be disabled while the URL is empty")
 	}
@@ -346,7 +355,7 @@ func TestRelaySettingsPersistAndRestart(t *testing.T) {
 	dir := t.TempDir()
 	app := startRelayUI(t, true, dir)
 	app.Press("id:settings-button")
-	app.Settle()
+	relaySection(app)
 	app.Type("id:relay-url", "wss://relay.example.test/")
 	app.Settle()
 	app.Press("id:relay-toggle")

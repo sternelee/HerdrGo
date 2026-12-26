@@ -5,6 +5,7 @@ package herd
 // goroutines and post onto the engine's.
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 
 	"sternelee/herdr-go/internal/hc"
 	"sternelee/herdr-go/internal/panereaders"
+	"sternelee/herdr-go/internal/relay"
 
 	"github.com/nsgo-dev/nsgo/core"
 )
@@ -68,8 +70,22 @@ type Store struct {
 	// Notice is the last user-visible error, such as a failed terminal.run
 	// ("" when there is none).
 	Notice *core.Signal[string]
+	// ConnDetail narrates the connection: "Connecting…", "Connected",
+	// "Connection lost — reconnecting…" ("" when there is nothing to say).
+	ConnDetail *core.Signal[string]
 
 	client *hc.Client
+	// remoteLink is the phone link this app dials (a relay or LAN URL);
+	// "" means a local herdr-core. remoteOpen is its opener, or nil.
+	remoteLink string
+	remoteOpen hc.Opener
+	// remoteGen counts remote connection attempts, so a stale failure or
+	// close never schedules a second reconnect.
+	remoteGen int
+	// remoteRetry is set while a reconnect is scheduled; remoteDelay is
+	// the current backoff between attempts.
+	remoteRetry bool
+	remoteDelay time.Duration
 	// atts are the live attaches by terminal address.
 	atts map[string]*attachState
 	// sizes remembers each pane's box in cols and rows.
@@ -143,6 +159,7 @@ func NewStore(cx *core.Scope) *Store {
 		SeenRev:     core.NewSignal(cx, 0),
 		infos:       core.NewSignalFunc(cx, map[string]PaneInfo{}, infosEqual),
 		Notice:      core.NewSignal(cx, ""),
+		ConnDetail:  core.NewSignal(cx, ""),
 		seen:        map[string]string{},
 		owned:       map[string]bool{},
 		ownedPanes:  map[string]bool{},
@@ -187,7 +204,15 @@ func (s *Store) showDemo() {
 	s.mu.Lock()
 	s.demo = true
 	s.mu.Unlock()
+	// Demo terminals are not the core's: the first real list prunes their
+	// panes and adopts any saved workspace.
+	s.listsLoaded = false
 	s.Conn.Set(ConnDemo)
+	if os.Getenv("HERDR_DEMO") == "1" {
+		s.ConnDetail.Set("")
+	} else {
+		s.ConnDetail.Set("Demo — no desktop connected. Open Settings → Connect to a desktop.")
+	}
 	s.Machines.Set(demoMachines)
 	s.Terminals.Set(demoTerminals)
 	s.Layout.OpenAddress("t1")
@@ -198,50 +223,112 @@ func (s *Store) showDemo() {
 	s.syncPanes()
 }
 
-// Connect dials herdr-core: the socket when there is one, else
-// `hc connect`; with neither it stands in with the demo herd.
+// ConnectVia makes the store reach a desktop through a phone link
+// (wss://relay/c/<code>/nano or ws://lan:port/c/<code>/nano) instead of a
+// local herdr-core, and connects. It returns an error for a link that is
+// not a phone link.
+func (s *Store) ConnectVia(link string) error {
+	u, err := relay.PhoneLink(link)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.remoteLink = u
+	s.remoteOpen = func() (hc.Link, error) { return relay.DialPhone(context.Background(), u) }
+	s.remoteRetry = false
+	s.mu.Unlock()
+	s.Connect()
+	return nil
+}
+
+// RemoteLink is the phone link the store dials, "" for a local core.
+func (s *Store) RemoteLink() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.remoteLink
+}
+
+// Disconnect drops the client and the attaches and forgets the phone
+// link: the store is back to its local (or demo) state until the next
+// Connect/ConnectVia.
+func (s *Store) Disconnect() {
+	s.mu.Lock()
+	s.demo = false
+	s.remoteLink = ""
+	s.remoteOpen = nil
+	s.remoteGen++
+	s.remoteRetry = false
+	c := s.client
+	s.client = nil
+	s.mu.Unlock()
+	if c != nil {
+		c.Stop()
+	}
+	for addr := range s.atts {
+		s.detachNow(addr)
+	}
+	s.post(func() {
+		s.Conn.Set(ConnOff)
+		s.ConnDetail.Set("")
+		s.Notice.Set("")
+	})
+}
+
+// opener is the connection source for hc clients and attaches: the phone
+// link when one is set, else the local core (nil without either).
+func (s *Store) opener() hc.Opener {
+	s.mu.Lock()
+	remote := s.remoteOpen
+	s.mu.Unlock()
+	if remote != nil {
+		return remote
+	}
+	return hc.LocalOpener(hc.SocketPath(), hc.FindHc())
+}
+
+// Connect dials herdr-core: the phone link when one is set, else the local
+// socket, else `hc connect`; with none of them it stands in with the demo
+// herd.
 func (s *Store) Connect() {
 	if os.Getenv("HERDR_DEMO") == "1" {
 		s.showDemo()
 		return
 	}
-	socket := hc.SocketPath()
-	exe := hc.FindHc()
-	if socket == "" && exe == "" {
+	// Leaving the demo (a link was just configured): real attaches now.
+	s.mu.Lock()
+	s.demo = false
+	remote := s.remoteOpen
+	gen := s.remoteGen + 1
+	s.remoteGen = gen
+	s.remoteRetry = false
+	s.mu.Unlock()
+	if remote != nil {
+		s.startClient(remote, true, gen)
+		return
+	}
+	open := s.opener()
+	if open == nil {
 		s.showDemo()
 		return
 	}
-	s.post(func() { s.Conn.Set(ConnConnecting) })
-	c := hc.NewClient(hc.Handler{
+	s.startClient(open, false, gen)
+}
+
+// startClient creates the hc client on open and starts it. remote selects
+// the reconnect path on failure.
+func (s *Store) startClient(open hc.Opener, remote bool, gen int) {
+	s.post(func() {
+		s.Conn.Set(ConnConnecting)
+		if remote {
+			s.ConnDetail.Set("Connecting to desktop…")
+		} else {
+			s.ConnDetail.Set("Connecting to herdr-core…")
+		}
+	})
+	var c *hc.Client
+	c = hc.NewClient(hc.Handler{
 		Result: func(method string, result json.RawMessage, errText string) {
-			if errText != "" {
-				return
-			}
-			switch method {
-			case "terminal.list":
-				var reply struct {
-					Terminals []Terminal `json:"terminals"`
-					Machines  []Machine  `json:"machines"`
-				}
-				if json.Unmarshal(result, &reply) == nil {
-					s.post(func() { s.applyTerminals(reply.Terminals, reply.Machines) })
-				}
-			case "terminal.read":
-				var reply struct {
-					Text string `json:"text"`
-				}
-				if json.Unmarshal(result, &reply) == nil {
-					blocks := Parse(reply.Text)
-					s.post(func() {
-						// A read races a selection change; keep the
-						// agent the read was for only.
-						if s.lastRead != "" && s.Selected.Get() == s.lastRead {
-							s.Blocks.Set(blocks)
-							s.Age.Update(func(n int) int { return n + 1 })
-						}
-					})
-				}
-			}
+			s.handleResult(method, result, errText)
 		},
 		Event: func(params json.RawMessage) { s.onEvent(params) },
 		StateChanged: func(state hc.State, why string) {
@@ -249,25 +336,148 @@ func (s *Store) Connect() {
 				switch state {
 				case hc.StateReady:
 					s.Conn.Set(ConnReady)
+					s.ConnDetail.Set("Connected")
 					s.mu.Lock()
-					cc := s.client
-					s.mu.Unlock()
-					if cc != nil {
-						s.refreshLists(cc)
-						s.loadDoc()
+					if s.client == c {
+						s.remoteRetry = false
+						s.remoteDelay = 0
 					}
+					s.mu.Unlock()
+					s.refreshLists(c)
+					s.loadDoc()
 				case hc.StateFailed:
+					if remote {
+						s.remoteLost(gen, "")
+					} else {
+						s.Conn.Set(ConnFailed)
+						s.ConnDetail.Set("herdr-core is not reachable")
+					}
+				}
+			})
+		},
+		Closed: func(why string) {
+			s.post(func() {
+				if remote {
+					s.remoteLost(gen, "")
+				} else {
 					s.Conn.Set(ConnFailed)
+					s.ConnDetail.Set("herdr-core went away")
 				}
 			})
 		},
 	})
 	s.mu.Lock()
-	s.client = c
-	s.mu.Unlock()
-	if err := c.Start(socket, exe); err != nil {
-		s.showDemo()
+	if gen == s.remoteGen || !remote {
+		s.client = c
 	}
+	s.mu.Unlock()
+	if remote {
+		// A phone link dials over the network: the two WebSocket dials
+		// must not block the engine goroutine.
+		go func() {
+			if err := c.StartOpener(open); err != nil {
+				s.post(func() { s.remoteLost(gen, err.Error()) })
+			}
+		}()
+		return
+	}
+	if err := c.StartOpener(open); err != nil {
+		s.post(func() {
+			s.Conn.Set(ConnFailed)
+			s.ConnDetail.Set("herdr-core is not listening")
+		})
+	}
+}
+
+// handleResult is the shared result handler for the hc client.
+func (s *Store) handleResult(method string, result json.RawMessage, errText string) {
+	if errText != "" {
+		return
+	}
+	switch method {
+	case "terminal.list":
+		var reply struct {
+			Terminals []Terminal `json:"terminals"`
+			Machines  []Machine  `json:"machines"`
+		}
+		if json.Unmarshal(result, &reply) == nil {
+			s.post(func() { s.applyTerminals(reply.Terminals, reply.Machines) })
+		}
+	case "terminal.read":
+		var reply struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(result, &reply) == nil {
+			blocks := Parse(reply.Text)
+			s.post(func() {
+				// A read races a selection change; keep the agent the read
+				// was for only.
+				if s.lastRead != "" && s.Selected.Get() == s.lastRead {
+					s.Blocks.Set(blocks)
+					s.Age.Update(func(n int) int { return n + 1 })
+				}
+			})
+		}
+	}
+}
+
+// remoteLost handles a dropped or refused phone link: it drops the client
+// and the attaches, says so, and retries in a moment while the link is
+// still configured.
+func (s *Store) remoteLost(gen int, why string) {
+	s.mu.Lock()
+	if gen != s.remoteGen || s.remoteOpen == nil || s.remoteRetry {
+		s.mu.Unlock()
+		return
+	}
+	s.remoteRetry = true
+	// Back off between attempts: 1.5 s, 3 s, 6 s, then 10 s.
+	delay := s.remoteDelay
+	if delay == 0 {
+		delay = 1500 * time.Millisecond
+	}
+	next := delay * 2
+	if next > 10*time.Second {
+		next = 10 * time.Second
+	}
+	s.remoteDelay = next
+	c := s.client
+	s.mu.Unlock()
+	if c != nil {
+		c.Stop()
+	}
+	for addr := range s.atts {
+		s.detachNow(addr)
+	}
+	s.Conn.Set(ConnFailed)
+	detail := "Connection lost — reconnecting…"
+	if why != "" && why != "herdr-core is not reachable" {
+		detail = strings.ToUpper(why[:1]) + why[1:] + " — reconnecting…"
+	}
+	s.ConnDetail.Set(detail)
+	s.cx.AfterFunc(delay, func() {
+		s.post(func() {
+			if s.cx.Disposed() {
+				return
+			}
+			s.mu.Lock()
+			if gen != s.remoteGen || s.remoteOpen == nil {
+				s.mu.Unlock()
+				return
+			}
+			open := s.remoteOpen
+			s.remoteGen++
+			next := s.remoteGen
+			s.remoteRetry = false
+			old := s.client
+			s.client = nil
+			s.mu.Unlock()
+			if old != nil {
+				old.Stop()
+			}
+			s.startClient(open, true, next)
+		})
+	})
 }
 
 func (s *Store) refreshLists(c *hc.Client) {
@@ -1357,7 +1567,9 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 	// reports the done status the user should hear about, and its pane
 	// keeps its last screen instead of going blank.
 	s.Terminals.Set(terms)
-	if len(machines) > 0 {
+	if machines != nil {
+		// An explicit empty list clears the demo machines; a reply that
+		// omits the field leaves what is known.
 		s.Machines.Set(machines)
 	}
 	known := map[string]bool{}
@@ -1391,11 +1603,14 @@ func (s *Store) applyTerminals(terms []Terminal, machines []Machine) {
 			}
 		}
 	}
-	// First list after a restart: bring the saved workspace back.
-	if !s.listsLoaded && len(s.SavedTabs) > 0 {
-		tabs := s.SavedTabs
-		s.Layout.Restore(tabs, s.SavedActive)
-		s.SavedTabs = nil
+	// First list after a restart (or after leaving the demo): bring the
+	// saved workspace back and drop panes whose terminals are unknown.
+	if !s.listsLoaded {
+		if len(s.SavedTabs) > 0 {
+			tabs := s.SavedTabs
+			s.Layout.Restore(tabs, s.SavedActive)
+			s.SavedTabs = nil
+		}
 		s.Layout.PruneAddress(known)
 	}
 	// Now that the live terminals are known, drop dead document tabs

@@ -285,20 +285,22 @@ func (s *Stream) Hello() {
 // DialStream opens a framed connection to the core: the socket when there
 // is one, else an `hc connect` child.
 func DialStream(sock, exe string, h StreamHandler) (*Stream, error) {
-	var link Link
-	var err error
-	if sock != "" {
-		link, err = dialUnix(sock)
-		if err != nil {
-			return nil, err
-		}
-	} else if exe != "" {
-		link, err = startChild(exe)
-		if err != nil {
-			return nil, err
-		}
-	} else {
+	open := LocalOpener(sock, exe)
+	if open == nil {
 		return nil, fmt.Errorf("no core")
+	}
+	return DialStreamOpener(open, h)
+}
+
+// DialStreamOpener opens a framed connection through open: the local core
+// or a phone's relay link.
+func DialStreamOpener(open Opener, h StreamHandler) (*Stream, error) {
+	if open == nil {
+		return nil, fmt.Errorf("no core")
+	}
+	link, err := open()
+	if err != nil {
+		return nil, err
 	}
 	return NewStream(link, h), nil
 }

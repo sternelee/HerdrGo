@@ -43,6 +43,9 @@ type Handler struct {
 	Event func(params json.RawMessage)
 	// The connection went ready, failed, or closed.
 	StateChanged func(state State, why string)
+	// Closed hears a connection ending without Stop: the core went away
+	// or a link dropped. Not called when the app stopped the client.
+	Closed func(why string)
 }
 
 // Link is one byte stream: a unix socket or an `hc connect` child.
@@ -57,19 +60,22 @@ type pendingEntry struct {
 }
 
 type conn struct {
+	l      Link
 	w      io.Writer
 	r      *bufio.Reader
 	mu     sync.Mutex
 	alive  bool
 	name   string
 	onLine lineFn
+	// onClose hears the link ending while the conn was still alive.
+	onClose func(error)
 
 	pending map[int64]pendingEntry
 }
 
-func newConn(l Link, name string, onLine lineFn) *conn {
-	c := &conn{w: l, r: bufio.NewReaderSize(l, 64*1024), alive: true, name: name, onLine: onLine,
-		pending: map[int64]pendingEntry{}}
+func newConn(l Link, name string, onLine lineFn, onClose func(error)) *conn {
+	c := &conn{l: l, w: l, r: bufio.NewReaderSize(l, 64*1024), alive: true, name: name, onLine: onLine,
+		onClose: onClose, pending: map[int64]pendingEntry{}}
 	go func() {
 		defer l.Close()
 		for {
@@ -82,8 +88,12 @@ func newConn(l Link, name string, onLine lineFn) *conn {
 			line, err := c.r.ReadBytes('\n')
 			if err != nil {
 				c.mu.Lock()
+				was := c.alive
 				c.alive = false
 				c.mu.Unlock()
+				if was && c.onClose != nil {
+					c.onClose(err)
+				}
 				return
 			}
 			trim := trimSpace(line)
@@ -115,8 +125,13 @@ func (c *conn) send(line []byte) {
 
 func (c *conn) close() {
 	c.mu.Lock()
+	was := c.alive
 	c.alive = false
 	c.mu.Unlock()
+	if was && c.l != nil {
+		// Ending the link unblocks the reader goroutine.
+		c.l.Close()
+	}
 }
 
 // Client speaks to herdr-core on two connections. Its callbacks run on the
@@ -148,60 +163,60 @@ func (c *Client) Alive() bool {
 	return c.calls != nil && c.calls.alive
 }
 
+// Opener opens one connection to the core: a unix socket, an `hc connect`
+// child, or a phone's relay link.
+type Opener func() (Link, error)
+
+// LocalOpener dials the way a local client does: the socket when there is
+// one, else an `hc connect` child. It returns nil when neither exists.
+func LocalOpener(sock, exe string) Opener {
+	switch {
+	case sock != "":
+		return func() (Link, error) { return dialUnix(sock) }
+	case exe != "":
+		return func() (Link, error) { return startChild(exe) }
+	}
+	return nil
+}
+
 // Start dials the core: the socket when there is one, else two
 // `hc connect` children.
 func (c *Client) Start(sock, exe string) error {
+	open := LocalOpener(sock, exe)
+	if open == nil {
+		c.mu.Lock()
+		c.nextID = 1
+		c.setStateLocked(StateFailed, "no herdr-core socket and no hc on PATH")
+		c.mu.Unlock()
+		return fmt.Errorf("no core")
+	}
+	return c.StartOpener(open)
+}
+
+// StartOpener opens the calls and events connections through open.
+func (c *Client) StartOpener(open Opener) error {
 	c.mu.Lock()
 	if c.state == StateConnecting || c.state == StateReady {
 		c.mu.Unlock()
 		return fmt.Errorf("already started")
 	}
 	c.exited = false
-	c.exe = exe
-	c.sock = sock
 	c.nextID = 1
 	c.setStateLocked(StateConnecting, "")
-	sockOK := sock != ""
 	c.mu.Unlock()
 
-	if sockOK {
-		callsLink, err := dialUnix(sock)
-		if err != nil {
-			c.mu.Lock()
-			c.setStateLocked(StateFailed, "herdr-core is not listening")
-			c.mu.Unlock()
-			return err
-		}
-		eventsLink, err := dialUnix(sock)
-		if err != nil {
-			callsLink.Close()
-			c.mu.Lock()
-			c.setStateLocked(StateFailed, "herdr-core is not listening")
-			c.mu.Unlock()
-			return err
-		}
-		c.startLinks(callsLink, eventsLink)
-		return nil
-	}
-
-	if exe == "" {
-		c.mu.Lock()
-		c.setStateLocked(StateFailed, "no herdr-core socket and no hc on PATH")
-		c.mu.Unlock()
-		return fmt.Errorf("no core")
-	}
-	callsLink, err := startChild(exe)
+	callsLink, err := open()
 	if err != nil {
 		c.mu.Lock()
-		c.setStateLocked(StateFailed, "could not start hc connect")
+		c.setStateLocked(StateFailed, "herdr-core is not reachable")
 		c.mu.Unlock()
 		return err
 	}
-	eventsLink, err := startChild(exe)
+	eventsLink, err := open()
 	if err != nil {
 		callsLink.Close()
 		c.mu.Lock()
-		c.setStateLocked(StateFailed, "could not start hc connect")
+		c.setStateLocked(StateFailed, "herdr-core is not reachable")
 		c.mu.Unlock()
 		return err
 	}
@@ -210,9 +225,23 @@ func (c *Client) Start(sock, exe string) error {
 }
 
 func (c *Client) startLinks(callsLink, eventsLink Link) {
+	closed := func(which string) func(error) {
+		return func(err error) {
+			c.mu.Lock()
+			stopped := c.exited
+			c.mu.Unlock()
+			if !stopped && c.handler.Closed != nil {
+				why := which
+				if err != nil {
+					why = err.Error()
+				}
+				c.handler.Closed(why)
+			}
+		}
+	}
 	var calls, events *conn
-	calls = newConn(callsLink, "calls", func(cc *conn, line []byte) { c.dispatchConn(cc, line, true) })
-	events = newConn(eventsLink, "events", func(cc *conn, line []byte) { c.dispatchConn(cc, line, false) })
+	calls = newConn(callsLink, "calls", func(cc *conn, line []byte) { c.dispatchConn(cc, line, true) }, closed("calls"))
+	events = newConn(eventsLink, "events", func(cc *conn, line []byte) { c.dispatchConn(cc, line, false) }, closed("events"))
 	c.mu.Lock()
 	c.calls = calls
 	c.events = events

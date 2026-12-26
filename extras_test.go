@@ -272,7 +272,7 @@ func TestPersistWorkspaceWritesLookFields(t *testing.T) {
 	mode := core.NewSignal(cx, "sessions")
 	relayURL := core.NewSignal(cx, "")
 	relayOn := core.NewSignal(cx, false)
-	persistWorkspace(cx, store, theme, termScale, chatScale, lineH, cellW, termFont, chatFont, mode, relayURL, relayOn)
+	persistWorkspace(cx, store, theme, termScale, chatScale, lineH, cellW, termFont, chatFont, mode, relayURL, relayOn, nil)
 	cx.Post(func() {})
 	chatScale.Set(1.3)
 	termFont.Set("Menlo")

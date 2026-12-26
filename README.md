@@ -83,6 +83,25 @@ Three connections, as the clients before it: one for calls
 own socket is preferred; `hc connect` children stand in where there is none.
 With no core at all the **demo** stands in.
 
+## Use from a phone
+
+1. **Desktop** — Settings → Relay: set the relay server (`wss://herdr.leeapp.dev`),
+   press *Enable relay*, and copy the **Mobile connect link**
+   (`wss://herdr.leeapp.dev/c/<code>/nano`). The desktop dials out to the
+   relay; nothing listens on a public port.
+2. **Phone** — the HerdrGo app (Android, iOS, HarmonyOS…) → Settings →
+   **Connect to a desktop**: paste the link and press *Connect*. The phone
+   dials the relay, the relay bridges to the desktop's herdr-core, and the
+   phone shows the same machines, agents and live terminals. On the same
+   Wi-Fi a `ws://<desktop>:8788/c/<code>/nano` LAN link works with no relay.
+
+The link is saved: the next launch connects on its own. A dropped link
+reconnects with backoff (1.5 s → 10 s) and the terminal re-attaches when
+the desktop is back. `HERDR_LINK=wss://…/c/<code>/nano` overrides the
+saved link (handy for `adb shell am start`). On touch screens the terminal
+shows its key bar (Esc, Tab, Ctrl, Alt, arrows…) above the software
+keyboard, and the Settings dialog scrolls.
+
 ## Run
 
 ```sh

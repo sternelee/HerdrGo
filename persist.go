@@ -11,6 +11,7 @@ import (
 	"hash/fnv"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"sternelee/herdr-go/internal/herd"
@@ -18,17 +19,36 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 )
 
+// appConfigDir is NSGo's config directory for this app, set at Root. On
+// Android and iOS os.UserConfigDir has no answer, so the app's own
+// ConfigDir is the place settings live.
+var appConfigDir string
+var mobileConfig bool
+
+// setConfigRoot remembers where this platform keeps app settings.
+func setConfigRoot(cx *core.Scope) {
+	if d := cx.ConfigDir(); d != "" {
+		appConfigDir = filepath.Join(d, "herdrgo")
+	}
+	switch cx.Env().OS() {
+	case core.OSAndroid, core.OSIOS:
+		mobileConfig = true
+	}
+}
+
 // configDir is the app's own config directory: $HERDR_CONFIG_DIR when set,
-// else <config>/herdrgo.
+// else <config>/herdrgo on desktops and NSGo's ConfigDir on phones.
 func configDir() string {
 	if d := os.Getenv("HERDR_CONFIG_DIR"); d != "" {
 		return d
 	}
-	d, err := os.UserConfigDir()
-	if err != nil {
-		return ""
+	if mobileConfig && appConfigDir != "" {
+		return appConfigDir
 	}
-	return filepath.Join(d, "herdrgo")
+	if d, err := os.UserConfigDir(); err == nil && d != "" {
+		return filepath.Join(d, "herdrgo")
+	}
+	return appConfigDir
 }
 
 // persistOn reports whether this run reads and writes the config files.
@@ -56,6 +76,9 @@ type lookSettings struct {
 	SidebarMode   string  `json:"sidebar_mode,omitempty"`
 	RelayURL      string  `json:"relay_url,omitempty"`
 	RelayOn       bool    `json:"relay_on,omitempty"`
+	// PhoneLink is the desktop link this app dials as a phone
+	// (wss://relay/c/<code>/nano or a LAN ws:// address).
+	PhoneLink string `json:"phone_link,omitempty"`
 }
 
 func loadSettings() lookSettings {
@@ -297,8 +320,12 @@ func itoaSafe(n int) string {
 func lookSettingsFromSignals(theme *core.Signal[string],
 	termScale, chatScale, lineH, cellW *core.Signal[float32],
 	termFont, chatFont *core.Signal[string], sidebarMode *core.Signal[string],
-	relayURL *core.Signal[string], relayOn *core.Signal[bool]) lookSettings {
+	relayURL *core.Signal[string], relayOn *core.Signal[bool], phoneLink *core.Signal[string]) lookSettings {
 	tf, cf := termFont.Get(), chatFont.Get()
+	pl := ""
+	if phoneLink != nil {
+		pl = strings.TrimSpace(phoneLink.Get())
+	}
 	return lookSettings{
 		Theme:         theme.Get(),
 		TerminalScale: termScale.Get(),
@@ -310,6 +337,7 @@ func lookSettingsFromSignals(theme *core.Signal[string],
 		SidebarMode:   sidebarMode.Get(),
 		RelayURL:      normalizeRelayURL(relayURL.Get()),
 		RelayOn:       relayOn.Get(),
+		PhoneLink:     pl,
 	}
 }
 
@@ -318,7 +346,7 @@ func lookSettingsFromSignals(theme *core.Signal[string],
 func persistWorkspace(cx *core.Scope, store *herd.Store, theme *core.Signal[string],
 	termScale, chatScale, lineH, cellW *core.Signal[float32],
 	termFont, chatFont *core.Signal[string], sidebarMode *core.Signal[string],
-	relayURL *core.Signal[string], relayOn *core.Signal[bool]) {
+	relayURL *core.Signal[string], relayOn *core.Signal[bool], phoneLink *core.Signal[string]) {
 	if !persistOn() {
 		return
 	}
@@ -340,12 +368,16 @@ func persistWorkspace(cx *core.Scope, store *herd.Store, theme *core.Signal[stri
 	})
 	core.Watch(cx, func() int {
 		h := fnv.New32a()
-		_, _ = h.Write([]byte(fmt.Sprintf("%s|%g|%g|%g|%g|%s|%s|%s|%s|%t",
+		link := ""
+		if phoneLink != nil {
+			link = phoneLink.Get()
+		}
+		_, _ = h.Write([]byte(fmt.Sprintf("%s|%g|%g|%g|%g|%s|%s|%s|%s|%t|%s",
 			theme.Get(), termScale.Get(), chatScale.Get(), lineH.Get(), cellW.Get(),
-			termFont.Get(), chatFont.Get(), sidebarMode.Get(), relayURL.Get(), relayOn.Get())))
+			termFont.Get(), chatFont.Get(), sidebarMode.Get(), relayURL.Get(), relayOn.Get(), link)))
 		return int(h.Sum32())
 	}, func(int) {
 		saveSettings(lookSettingsFromSignals(theme, termScale, chatScale, lineH, cellW,
-			termFont, chatFont, sidebarMode, relayURL, relayOn))
+			termFont, chatFont, sidebarMode, relayURL, relayOn, phoneLink))
 	})
 }
