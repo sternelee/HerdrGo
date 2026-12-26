@@ -16,6 +16,7 @@ import (
 
 	baseterm "github.com/nsgo-dev/nsgo/base/terminal"
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/ui"
 	uiterm "github.com/nsgo-dev/nsgo/ui/terminal"
 )
 
@@ -132,6 +133,181 @@ func gridMetrics(cx *core.Scope, scale float32, family string) (cellWv, cellHv, 
 	return cellW * cellMul, cellH * lineMul, 12 * scale, 17 * scale * lineMul
 }
 
+// gridPaneSizes remembers each grid's box, so a follower's (phone's)
+// terminal view can size its panned content and fit its rows.
+var gridPaneSizes = map[string]*core.Signal[core.Size]{}
+
+func gridPaneSize(cx *core.Scope, address string) *core.Signal[core.Size] {
+	if sig, ok := gridPaneSizes[address]; ok {
+		return sig
+	}
+	sig := core.NewSignal(cx, core.Size{})
+	gridPaneSizes[address] = sig
+	return sig
+}
+
+// viewerCellBox measures the cell box the NSGo terminal view will use for
+// a font size, the way its layout does (16 M's width over 16, and the
+// taller of the line height and ascent+descent, rounded up).
+func viewerCellBox(cx *core.Scope, font core.Font) (float32, float32) {
+	if cx != nil {
+		m := cx.MeasureText(strings.Repeat("M", 16), font)
+		rawW := m.Width / 16
+		rawH := max(m.LineHeight, m.Ascent+m.Descent)
+		if rawW > 0 && rawH > 0 {
+			return float32(max(rawW, 1)), float32(max(core.Points(math.Ceil(float64(rawH))), 1))
+		}
+	}
+	return 7.8, 17
+}
+
+// gridPan is a phone terminal's pan offset over the core's grid: (0,0)
+// shows the top-left of the screen, larger values show further right/down.
+type gridPan struct {
+	x, y *core.Signal[float32]
+}
+
+var gridPans = map[string]*gridPan{}
+
+func gridPanOf(cx *core.Scope, address string) *gridPan {
+	if p, ok := gridPans[address]; ok {
+		return p
+	}
+	p := &gridPan{x: core.NewSignal(cx, float32(0)), y: core.NewSignal(cx, float32(0))}
+	gridPans[address] = p
+	return p
+}
+
+// phoneKeyBarHeight is the height of the phone's key bar under the grid.
+const phoneKeyBarHeight core.Points = 40
+
+// followerView is a phone's terminal: it shows the core's own grid at the
+// user's text size instead of resizing the program, and a finger drag pans
+// over it when the grid is larger than the screen. Resizing the program is
+// the desktop's business: a phone narrowing its window (or opening a
+// sidebar) never changes the desktop's terminal width.
+func followerView(cx *core.Scope, store *herd.Store, address string, t *baseterm.Terminal,
+	th *baseterm.Theme, family string, scale float32, ref *baseterm.Ref) core.Node {
+	store.GridDimsRev.Get()
+	pane := gridPaneSize(cx, address)
+	box := pane.Get()
+	cols, rows := store.GridDims(address)
+	if cols <= 0 || rows <= 0 {
+		cols, rows = store.TerminalDims(address)
+	}
+	if cols <= 0 || rows <= 0 {
+		cols, rows = 100, 30
+	}
+	fontSize := 12 * scale
+	cw, ch := viewerCellBox(cx, core.Font{Family: family, Size: core.Points(fontSize)})
+	gridW := float32(cols)*cw + 2*float32(gridPadX)
+	gridH := float32(rows)*ch + 2*float32(gridPadY)
+	pan := gridPanOf(cx, address)
+	viewportW := float32(box.Width)
+	if viewportW <= 0 {
+		viewportW = 360
+	}
+	viewportH := float32(box.Height) - float32(phoneKeyBarHeight)
+	if viewportH <= 0 {
+		viewportH = 560
+	}
+	maxX := max(float32(0), gridW-viewportW)
+	maxY := max(float32(0), gridH-viewportH)
+	// The offsets are read in a StyleFunc, not here: panning must not
+	// rebuild the view tree (it would drop the pan gesture mid-drag).
+	panX := func() float32 { return min(max(pan.x.Get(), 0), maxX) }
+	panY := func() float32 { return min(max(pan.y.Get(), 0), maxY) }
+
+	tv := uiterm.View{
+		Terminal:     t,
+		Theme:        th,
+		DarkTheme:    th,
+		Font:         core.Font{Family: family, Size: core.Points(fontSize)},
+		Padding:      gridPadding,
+		Cols:         cols,
+		Rows:         rows,
+		NoKeyBar:     true,
+		AutoFocus:    true,
+		PassKeys:     gridPassKeys(),
+		Label:        "Terminal input",
+		TestID:       "grid",
+		Ref:          ref,
+		OnFocus:      func() { store.GridClaim(address) },
+		OnSizeChange: func(cols, rows int) { store.GridResized(address, cols, rows) },
+		Style: core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0),
+			Width: core.Pt(core.Points(gridW)), Height: core.Pt(core.Points(gridH))},
+	}
+	var baseX, baseY float32
+	return core.View{
+		Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0), Direction: core.Column},
+		Children: []core.Node{
+			core.View{
+				TestID: "grid-pan",
+				Style:  core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0), Overflow: core.Hidden, Position: core.Relative},
+				Children: []core.Node{
+					core.View{
+						TestID: "grid-canvas",
+						StyleFunc: func() core.Style {
+							return core.Style{Position: core.Absolute, Left: core.Pt(core.Points(-panX())), Top: core.Pt(core.Points(-panY())),
+								Width: core.Pt(core.Points(gridW)), Height: core.Pt(core.Points(gridH))}
+						},
+						Children: []core.Node{tv},
+					},
+					// The finger layer above the terminal: a drag pans the
+					// grid, a tap focuses the terminal for typing. It is
+					// nearly invisible so native hit testing gives it the
+					// touch instead of the terminal's inner scroll layer.
+					core.View{
+						TestID: "grid-touch",
+						Style: core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0),
+							Background: core.RGBA(0x000000, 0.002)},
+						OnPan: func(e core.PanEvent) {
+							switch e.Phase {
+							case core.GestureBegan:
+								baseX, baseY = pan.x.Get(), pan.y.Get()
+							case core.GestureChanged, core.GestureEnded:
+								pan.x.Set(min(max(baseX-float32(e.Translation.X), 0), maxX))
+								pan.y.Set(min(max(baseY-float32(e.Translation.Y), 0), maxY))
+							}
+						},
+						OnPress: func(core.PressEvent) { ref.Focus() },
+					},
+				},
+			},
+			phoneKeyBar(cx, store, address, ref),
+		},
+	}
+}
+
+// phoneKeyBar is the phone's own key bar over the software keyboard: the
+// keys a phone keyboard lacks (Esc, Tab, Ctrl chords, arrows), fixed at
+// the bottom of the screen while the terminal above it is panned.
+func phoneKeyBar(cx *core.Scope, store *herd.Store, address string, ref *baseterm.Ref) core.Node {
+	keys := []struct{ label, key string }{
+		{"Esc", "escape"}, {"Tab", "tab"},
+		{"^C", "ctrl+c"}, {"^D", "ctrl+d"}, {"^L", "ctrl+l"},
+		{"←", "left"}, {"↑", "up"}, {"↓", "down"}, {"→", "right"},
+	}
+	var items []core.Node
+	for _, k := range keys {
+		k := k
+		items = append(items, ui.Button{
+			Text: k.label, Label: k.label, Variant: ui.ButtonSecondary, Size: ui.SizeSmall,
+			TestID: "kbar-" + strings.ReplaceAll(k.key, "+", "-"),
+			OnPress: func() {
+				store.GridInput(address, k.key)
+				// Keep the keyboard on the terminal for the next typed key.
+				ref.Focus()
+			},
+		})
+	}
+	return core.Scroll{
+		Horizontal: true, HideIndicator: true, TestID: "phone-keybar",
+		Style:    core.Style{FlexShrink: core.NoShrink, Padding: core.Symmetric(4, 6), Background: ui.ColorsOf(cx).Raised()},
+		Children: []core.Node{hStack(core.Style{Gap: 6, AlignItems: core.AlignCenter}, items)},
+	}
+}
+
 // gridRefs binds each address's terminal.View ref so the palette's
 // selection and copy actions can reach the mounted view.
 var gridRefs = map[string]*baseterm.Ref{}
@@ -170,6 +346,7 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 			if b.Size.Width <= 0 || b.Size.Height <= 0 {
 				return
 			}
+			gridPaneSize(cx, address).Set(b.Size)
 			w, h := gridContentBox(b.Size.Width, b.Size.Height)
 			if w < 1 {
 				w = 1
@@ -220,6 +397,9 @@ func (g TerminalGrid) Render(cx *core.Scope) core.Node {
 				scale := scaleNow()
 				family := g.familyNow()
 				th := themeOf(cx)
+				if store.RemoteLink() != "" {
+					return followerView(cx, store, address, t, th, family, scale, ref)
+				}
 				return uiterm.View{
 					Terminal:     t,
 					Theme:        th,

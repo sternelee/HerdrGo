@@ -36,6 +36,13 @@ type fakePhoneCore struct {
 	attachN int
 	lists   int
 	conns   []*websocket.Conn
+	// attachCols/Rows is the size the phone asked for when attaching.
+	attachCols, attachRows int
+	// resizes are the KindResize frames the phone sent (a follower sends
+	// none).
+	resizes [][2]int
+	// events is the events connection's stream, to push notifications.
+	events *wsStream
 }
 
 // dropAll closes every live link (a network drop or the desktop going
@@ -70,6 +77,31 @@ func screenTextNow(app *nsgotest.App, address string) string {
 	case <-time.After(time.Second):
 		return ""
 	}
+}
+
+// pushSize emits a core "size" event: the desktop resized the terminal.
+func (f *fakePhoneCore) pushSize(address string, cols, rows int) {
+	f.mu.Lock()
+	ev := f.events
+	f.mu.Unlock()
+	if ev == nil {
+		return
+	}
+	ev.writeJSON(map[string]any{"jsonrpc": "2.0", "method": "event", "params": map[string]any{
+		"type": "size", "terminal": address, "data": map[string]any{"cols": cols, "rows": rows},
+	}})
+}
+
+func (f *fakePhoneCore) resizeFrames() [][2]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([][2]int(nil), f.resizes...)
+}
+
+func (f *fakePhoneCore) attachedSize() (int, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attachCols, f.attachRows
 }
 
 func (f *fakePhoneCore) attached() int {
@@ -151,7 +183,15 @@ func (f *fakePhoneCore) servePlain(st *wsStream) {
 			continue
 		}
 		switch msg.Method {
-		case "hello", "events.subscribe":
+		case "hello":
+			if msg.ID != 0 {
+				st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
+			}
+		case "events.subscribe":
+			// The event stream carries the core's notifications.
+			f.mu.Lock()
+			f.events = st
+			f.mu.Unlock()
 			if msg.ID != 0 {
 				st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
 			}
@@ -162,7 +202,7 @@ func (f *fakePhoneCore) servePlain(st *wsStream) {
 			st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{
 				"terminals": []any{map[string]any{
 					"address": "d1", "name": "claude", "agent": "claude", "cwd": "/repo",
-					"state": "live", "cols": 80, "rows": 24,
+					"state": "live", "cols": 120, "rows": 40,
 					"status": map[string]any{"state": "working", "msg": "writing"},
 				}},
 				"machines": []any{},
@@ -206,6 +246,7 @@ func (f *fakePhoneCore) serveFramed(st *wsStream) {
 			if msg.Method == "terminal.attach" {
 				f.mu.Lock()
 				f.attachN++
+				f.attachCols, f.attachRows = msg.Params.Cols, msg.Params.Rows
 				f.mu.Unlock()
 				res, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{
 					"channel": 1,
@@ -217,6 +258,13 @@ func (f *fakePhoneCore) serveFramed(st *wsStream) {
 				st.writeFrame(0, 0, res)
 				// The first paint: what the program shows.
 				st.writeFrame(1, 0, []byte("\x1b[2J\x1b[Hphone screen ready\r\n$ "))
+			}
+		case kind == 3:
+			// KindResize: cols, rows (u16 each).
+			if len(payload) >= 4 {
+				f.mu.Lock()
+				f.resizes = append(f.resizes, [2]int{int(binary.LittleEndian.Uint16(payload[0:2])), int(binary.LittleEndian.Uint16(payload[2:4]))})
+				f.mu.Unlock()
 			}
 		case ch == 1 && kind == 0:
 			// Typed bytes reach the desktop; echo them so the screen shows.
@@ -587,5 +635,108 @@ func TestDesktopSettingsKeepRelay(t *testing.T) {
 	}
 	if !app.Exists("id:phone-link") {
 		t.Fatal("Connect to a desktop is missing on a desktop")
+	}
+}
+
+// A phone is a follower of the desktop's terminal size: it attaches at the
+// core's current size, never sends Resize frames when its own layout or
+// text size changes, and follows a size event the desktop's viewer causes.
+func TestPhoneFollowerSize(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	f, link := startFakePhoneCore(t)
+	t.Setenv("HERDR_LINK", link)
+
+	app := nsgotest.Start(t, Root)
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agent-d1") })
+	app.Press("id:agent-d1")
+	app.WaitUntil(5*time.Second, func() bool { return f.attached() > 0 })
+	// The attach carried the core's own size (120x40), so attaching did not
+	// resize the program.
+	if c, r := f.attachedSize(); c != 120 || r != 40 {
+		t.Fatalf("attach asked for %dx%d, want the core's 120x40", c, r)
+	}
+	// Changing the terminal's text size re-fits the view but sends no
+	// Resize: the desktop's width stays as it is.
+	app.Press("role:button Machines and agents")
+	app.Settle()
+	app.Press("id:settings-button")
+	app.Settle()
+	app.Press("id:scale-up")
+	app.Press("id:scale-up")
+	app.Settle()
+	app.Key("escape")
+	app.Settle()
+	if rs := f.resizeFrames(); len(rs) != 0 {
+		t.Fatalf("the phone sent Resize frames: %v", rs)
+	}
+	// The desktop resizes the terminal: the core sends a size event, and
+	// the phone's emulator follows it.
+	f.pushSize("d1", 90, 30)
+	app.WaitUntil(5*time.Second, func() bool {
+		cols, rows := gridDimsNow(app, "d1")
+		return cols == 90 && rows == 30
+	})
+	if rs := f.resizeFrames(); len(rs) != 0 {
+		t.Fatalf("following a core size sent Resize frames: %v", rs)
+	}
+}
+
+// gridDimsNow reads an attached terminal's grid size on the engine.
+func gridDimsNow(app *nsgotest.App, address string) (int, int) {
+	type dims struct{ c, r int }
+	ch := make(chan dims, 1)
+	app.Post(func() {
+		if st := lastRootStore; st != nil {
+			c, r := st.GridDims(address)
+			ch <- dims{c, r}
+			return
+		}
+		ch <- dims{}
+	})
+	app.Settle()
+	select {
+	case d := <-ch:
+		return d.c, d.r
+	case <-time.After(2 * time.Second):
+		return 0, 0
+	}
+}
+
+// A finger drag pans a follower's terminal over the core's grid: the grid
+// view moves opposite the finger inside a clipped viewport, without
+// touching the core's size.
+func TestPhoneFollowerPan(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	f, link := startFakePhoneCore(t)
+	t.Setenv("HERDR_LINK", link)
+
+	app := nsgotest.Start(t, Root)
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agent-d1") })
+	app.Press("id:agent-d1")
+	app.WaitUntil(5*time.Second, func() bool { return f.attached() > 0 })
+	// A tall desktop terminal (the core resized it): the grid is larger
+	// than the phone in both directions, so a drag pans both ways.
+	f.pushSize("d1", 120, 120)
+	app.WaitUntil(5*time.Second, func() bool {
+		c, r := gridDimsNow(app, "d1")
+		return c == 120 && r == 120
+	})
+	app.Settle()
+	before := app.FindMounted("id:grid-canvas").Frame
+	// Drag left by 160 pt and up by 90 pt: the terminal scrolls right/down.
+	app.DragAt("id:grid-pan", core.Point{X: 320, Y: 200}, core.Point{X: -80, Y: -45}, core.Point{X: -160, Y: -90})
+	app.Settle()
+	after := app.FindMounted("id:grid-canvas").Frame
+	if after.Origin.X >= before.Origin.X || after.Origin.Y >= before.Origin.Y {
+		t.Fatalf("grid did not pan: before %+v after %+v", before, after)
+	}
+	if rs := f.resizeFrames(); len(rs) != 0 {
+		t.Fatalf("panning sent Resize frames: %v", rs)
 	}
 }

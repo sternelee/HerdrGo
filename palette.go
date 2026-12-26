@@ -205,6 +205,9 @@ func runPaletteItem(store *herd.Store, theme *core.Signal[string], settingsOpen,
 		store.SetActiveTab(i)
 	case strings.HasPrefix(id, "agent:"):
 		store.Select(strings.TrimPrefix(id, "agent:"))
+		if phoneSwitchToContent != nil {
+			phoneSwitchToContent()
+		}
 	case strings.HasPrefix(id, "peek:"):
 		store.PeekOpen(strings.TrimPrefix(id, "peek:"))
 	}

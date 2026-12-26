@@ -24,6 +24,19 @@ func startDemo(t *testing.T) *nsgotest.App {
 	return nsgotest.Start(t, Root)
 }
 
+// openWorkspace leaves a phone's sidebar screen for the workspace: a
+// narrow window shows one screen at a time (the list first, expanded by
+// default). A wide window shows both already.
+func openWorkspace(app *nsgotest.App) {
+	if app.Exists("id:tabs") {
+		return
+	}
+	if app.Exists("id:agent-t1") {
+		app.Press("id:agent-t1")
+		app.Settle()
+	}
+}
+
 // The demo herd stands in with no core: machines in the sidebar, one
 // agent open, its transcript on screen.
 func TestDemoHerd(t *testing.T) {
@@ -35,7 +48,10 @@ func TestDemoHerd(t *testing.T) {
 	if !app.Exists("id:agents") {
 		t.Fatal("the agents sidebar is missing")
 	}
-	// The demo opens t1, whose transcript has a user line.
+	// Picking t1 opens the workspace and its transcript (the demo opens
+	// t1 in chat mode).
+	app.Press("id:agent-t1")
+	app.Settle()
 	if !app.Exists("id:msg-0") {
 		t.Fatal("the transcript is empty in the demo")
 	}

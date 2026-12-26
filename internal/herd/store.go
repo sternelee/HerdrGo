@@ -53,6 +53,9 @@ type Store struct {
 	Age *core.Signal[int]
 	// GridRev bumps whenever any grid paints.
 	GridRev *core.Signal[int]
+	// GridDimsRev bumps when an attached terminal's grid size changes (the
+	// core's size, which a phone follower's view follows).
+	GridDimsRev *core.Signal[int]
 	// GridTermRev bumps whenever an attach's terminal is created or dropped,
 	// so a mounted view rebinds to the new terminal without rebuilding on
 	// every paint.
@@ -153,6 +156,7 @@ func NewStore(cx *core.Scope) *Store {
 		Blocks:      core.NewSignalFunc(cx, []Block{}, sliceEqual[Block]),
 		Age:         core.NewSignal(cx, 0),
 		GridRev:     core.NewSignal(cx, 0),
+		GridDimsRev: core.NewSignal(cx, 0),
 		GridTermRev: core.NewSignal(cx, 0),
 		Filter:      core.NewSignal(cx, ""),
 		Peek:        core.NewSignal(cx, ""),
@@ -505,6 +509,18 @@ func (s *Store) onEvent(params json.RawMessage) {
 		}
 	case "doc":
 		s.post(func() { s.loadDoc() })
+	case "size":
+		// The core's terminal changed size (a viewer resized it): remember
+		// it and, when this is a follower (a phone), resize the emulator
+		// and the view to match instead of resizing the core back.
+		var d struct {
+			Cols int `json:"cols"`
+			Rows int `json:"rows"`
+		}
+		if json.Unmarshal(ev.Data, &d) == nil && d.Cols > 0 && d.Rows > 0 && ev.Address != "" {
+			s.post(func() { s.applyCoreSize(ev.Address, d.Cols, d.Rows) })
+		}
+		return
 	}
 	// An event about the open agent reads its screen at once. The event's
 	// data is a partial patch for some types, so only refresh with it when
@@ -1075,6 +1091,38 @@ func (s *Store) readOnce(address string, stop chan struct{}) string {
 		return ""
 	case <-time.After(2 * time.Second):
 		return ""
+	}
+}
+
+// applyCoreSize follows a size change the core reported for a terminal.
+// The terminal record keeps the new size (a later attach uses it), and a
+// follower's emulator (the phone's) is resized to it. Runs on the engine
+// goroutine.
+func (s *Store) applyCoreSize(address string, cols, rows int) {
+	// Update the record.
+	terms := s.Terminals.Get()
+	changed := false
+	for i := range terms {
+		if terms[i].Address == address && (terms[i].Cols != cols || terms[i].Rows != rows) {
+			terms[i].Cols = cols
+			terms[i].Rows = rows
+			changed = true
+		}
+	}
+	if changed {
+		s.Terminals.Set(terms)
+	}
+	if att := s.atts[address]; att != nil {
+		if att.conn != nil {
+			att.conn.expectCoreSize(cols, rows)
+		}
+		if att.term != nil {
+			if c, r := att.term.Size(); c != cols || r != rows {
+				att.term.Resize(cols, rows)
+			}
+		}
+		s.GridDimsRev.Update(func(n int) int { return n + 1 })
+		s.bumpGrid(att)
 	}
 }
 

@@ -29,6 +29,11 @@ type attachConn struct {
 	channel uint32
 	closed  bool
 
+	// follower is a viewer that must not resize the program (the phone
+	// over a relay): the core's size is followed, never dictated, so a
+	// smaller window on the phone does not change the desktop's terminal.
+	follower bool
+
 	// suppress is a size the core just told us (OnSize): the Terminal's
 	// resize that applies it must not echo another Resize back unless this
 	// viewer leads.
@@ -49,9 +54,9 @@ func newAttachConn() *attachConn {
 // ScreenSize state machine calls it outside its lock.
 func (c *attachConn) writeResize(cols, rows int) {
 	c.mu.Lock()
-	stream, channel, closed := c.stream, c.channel, c.closed
+	stream, channel, closed, follower := c.stream, c.channel, c.closed, c.follower
 	c.mu.Unlock()
-	if stream == nil || channel == 0 || closed {
+	if follower || stream == nil || channel == 0 || closed {
 		return
 	}
 	stream.Resize(channel, uint16(cols), uint16(rows))
@@ -59,11 +64,26 @@ func (c *attachConn) writeResize(cols, rows int) {
 
 // Open records the size terminal.attach opened the channel at.
 func (c *attachConn) Open(cols, rows int) {
+	c.mu.Lock()
+	follower := c.follower
+	c.mu.Unlock()
+	if follower {
+		// The channel opened at the core's own size: follow it, send
+		// nothing.
+		c.size.Follow(cols, rows)
+		return
+	}
 	c.size.Open(cols, rows)
 }
 
 // Claim forces the current size to be re-sent after the settle delay.
 func (c *attachConn) Claim() {
+	c.mu.Lock()
+	follower := c.follower
+	c.mu.Unlock()
+	if follower {
+		return
+	}
 	c.size.Claim()
 }
 
@@ -177,10 +197,11 @@ func (c *attachConn) Resize(cols, rows int) error {
 		rows = 0xFFFF
 	}
 	c.mu.Lock()
+	follower := c.follower
 	suppressed := c.suppress == [2]int{cols, rows}
 	c.suppress = [2]int{}
 	c.mu.Unlock()
-	if suppressed {
+	if follower || suppressed {
 		return nil
 	}
 	c.size.Set(cols, rows)

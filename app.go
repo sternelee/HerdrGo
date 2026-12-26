@@ -100,6 +100,8 @@ func Root(cx *core.Scope) core.Node {
 	// One app per process in production; tests start several in a row, so
 	// the per-pane state maps start fresh with each root.
 	gridRefs = map[string]*baseterm.Ref{}
+	gridPaneSizes = map[string]*core.Signal[core.Size]{}
+	gridPans = map[string]*gridPan{}
 	splitStates = map[string]*splitState{}
 	paneWidths = map[string]*core.Signal[float32]{}
 	registerFonts(cx)
@@ -217,40 +219,60 @@ func Root(cx *core.Scope) core.Node {
 		return watchRoot(cx, store, draft, look)
 	}
 	// The sidebar starts expanded, including on phones: the herd is the
-	// app's entry point. Picking an agent on a narrow window folds it to
-	// make room for the conversation; the header's toggle reopens it.
+	// app's entry point.
 	sidebarOpen := core.NewSignal(cx, true)
 	bindShortcuts(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, draft, termScale)
+	cx.OnKeyWith("escape", core.KeyOptions{When: core.KeyAlways, OverModals: true}, func() {
+		if settingsOpen.Get() {
+			settingsOpen.Set(false)
+		}
+	})
 
-	shell := ui.SidebarShell{
-		Sidebar: []core.Node{agentsSidebar(cx, store, sidebarMode, func() {
-			if cx.Env().Window().Width < 700 {
-				sidebarOpen.Set(false)
+	var shell core.Node
+	if cx.Env().Window().Width < 700 {
+		// A phone has no room for the sidebar beside the workspace: one
+		// screen at a time. The list comes first (expanded by default);
+		// picking an agent opens the workspace full width with a toggle
+		// back to the list. The workspace keeps the whole window's width
+		// whether or not the list was visited, so no layout change on the
+		// phone ever resizes the terminal on the desktop.
+		phoneSwitchToContent = func() { sidebarOpen.Set(false) }
+		shell = core.Dynamic(func(cx *core.Scope) core.Node {
+			if sidebarOpen.Get() {
+				return phoneSidebarScreen(cx, store, sidebarMode, paletteOpen, settingsOpen, func() {
+					sidebarOpen.Set(false)
+				})
 			}
-		})},
-		SidebarFooter: []core.Node{
-			ui.Button{
-				Icon: lucide.Settings, Label: "Settings", Text: "Settings",
-				Variant: ui.ButtonGhost, Size: ui.SizeSmall, Style: core.Style{FlexGrow: 1},
-				TestID: "settings-button",
-				OnPress: func() {
-					settingsOpen.Set(true)
+			return phoneContentScreen(cx, store, theme, draft, look, settingsOpen, paletteOpen, sidebarOpen)
+		})
+	} else {
+		phoneSwitchToContent = nil
+		shell = ui.SidebarShell{
+			Sidebar: []core.Node{agentsSidebar(cx, store, sidebarMode, func() {})},
+			SidebarFooter: []core.Node{
+				ui.Button{
+					Icon: lucide.Settings, Label: "Settings", Text: "Settings",
+					Variant: ui.ButtonGhost, Size: ui.SizeSmall, Style: core.Style{FlexGrow: 1},
+					TestID: "settings-button",
+					OnPress: func() {
+						settingsOpen.Set(true)
+					},
 				},
 			},
-		},
-		Open: sidebarOpen.Get,
-		OnOpenChange: func(open bool) {
-			sidebarOpen.Set(open)
-		},
-		ToggleLabel: "Machines and agents",
-		// The shell's header is one fixed-height row; the tab strip lives
-		// at the top of the content instead of doubling that row.
-		Header: []core.Node{
-			headerRow(cx, store, draft, settingsOpen, paletteOpen, sidebarOpen),
-		},
-		Content: []core.Node{
-			contentArea(cx, store, theme, draft, look, settingsOpen),
-		},
+			Open: sidebarOpen.Get,
+			OnOpenChange: func(open bool) {
+				sidebarOpen.Set(open)
+			},
+			ToggleLabel: "Machines and agents",
+			// The shell's header is one fixed-height row; the tab strip lives
+			// at the top of the content instead of doubling that row.
+			Header: []core.Node{
+				headerRow(cx, store, draft, settingsOpen, paletteOpen, sidebarOpen),
+			},
+			Content: []core.Node{
+				contentArea(cx, store, theme, draft, look, settingsOpen),
+			},
+		}
 	}
 	return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
 		shell,
@@ -260,6 +282,63 @@ func Root(cx *core.Scope) core.Node {
 		machineSheet(cx, store, addMachineOpen, machineTarget, machineName),
 		palette(cx, store, theme, paletteOpen, settingsOpen, sidebarOpen, termScale, addMachineOpen),
 	}}
+}
+
+// phoneSwitchToContent leaves the sidebar screen for the workspace on a
+// phone (the palette picks an agent there too). Nil on a desktop.
+var phoneSwitchToContent func()
+
+// phoneSidebarScreen is the phone's first screen: the full-width herd list
+// (machines, agents, filter), with the palette and Settings.
+func phoneSidebarScreen(cx *core.Scope, store *herd.Store, sidebarMode *core.Signal[string], paletteOpen, settingsOpen *core.Signal[bool], onPicked func()) core.Node {
+	c := ui.ColorsOf(cx)
+	return core.View{
+		Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0),
+			PaddingEnv: core.EnvEdges{Top: core.EnvSafeArea, Bottom: core.EnvSafeArea}},
+		Children: []core.Node{
+			hStack(core.Style{Padding: core.Symmetric(6, 14), Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+				core.Text{Content: "HerdrGo", Style: core.Style{FontSize: 22, FontWeight: core.FontWeightBold, Color: c.Text(), FlexGrow: 1}},
+				ui.Button{Icon: lucide.Search, Label: "Command palette", Variant: ui.ButtonGhost, Size: ui.SizeSmall,
+					Side: 34, IconSize: 18, TestID: "palette-button", OnPress: func() { paletteOpen.Set(true) }},
+			}),
+			connBanner(cx, store, settingsOpen),
+			core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)}, Children: []core.Node{
+				agentsSidebar(cx, store, sidebarMode, onPicked),
+			}},
+			core.View{TestID: "sidebar-footer", Style: core.Style{Padding: core.Symmetric(4, 8)}, Children: []core.Node{
+				ui.Button{
+					Icon: lucide.Settings, Label: "Settings", Text: "Settings",
+					Variant: ui.ButtonGhost, Size: ui.SizeSmall, Style: core.Style{FlexGrow: 1},
+					TestID:  "settings-button",
+					OnPress: func() { settingsOpen.Set(true) },
+				},
+			}},
+		},
+	}
+}
+
+// phoneContentScreen is the phone's workspace screen: a header with the
+// toggle back to the herd, the tab strip and the active tab's panes, all
+// at the window's full width.
+func phoneContentScreen(cx *core.Scope, store *herd.Store, theme *core.Signal[string], draft *core.Signal[string], look appLook, settingsOpen, paletteOpen, sidebarOpen *core.Signal[bool]) core.Node {
+	c := ui.ColorsOf(cx)
+	return core.View{
+		Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0),
+			PaddingEnv: core.EnvEdges{Top: core.EnvSafeArea, Bottom: core.EnvSafeArea}},
+		Children: []core.Node{
+			hStack(core.Style{Height: core.Pt(48), Padding: core.Symmetric(0, 6), Gap: 4, AlignItems: core.AlignCenter,
+				Background: c.Background()}, []core.Node{
+				ui.Button{Icon: lucide.PanelLeft, Label: "Machines and agents", Variant: ui.ButtonGhost, Size: ui.SizeSmall,
+					Side: 34, IconSize: 18, TestID: "sidebar-toggle", OnPress: func() { sidebarOpen.Set(true) }},
+				core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0)}, Children: []core.Node{
+					headerRow(cx, store, draft, settingsOpen, paletteOpen, sidebarOpen),
+				}},
+			}),
+			core.View{Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0)}, Children: []core.Node{
+				contentArea(cx, store, theme, draft, look, settingsOpen),
+			}},
+		},
+	}
 }
 
 // peekOverlay shows a peeked agent as a floating card over the workspace
@@ -1348,6 +1427,34 @@ func settingsSheet(cx *core.Scope, store *herd.Store, theme *core.Signal[string]
 			}),
 		}...)
 	}
+	if cx.Env().Window().Width < 700 {
+		// On a phone Settings is a full screen of its own: a long list in a
+		// sheet over a phone window (or under the software keyboard) hides
+		// most of it. Done or Escape closes it.
+		return core.Dynamic(func(cx *core.Scope) core.Node {
+			if !open.Get() {
+				return core.View{}
+			}
+			cc := ui.ColorsOf(cx)
+			return core.View{
+				TestID: "settings-dialog",
+				Style: core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0),
+					ZIndex: 20, Background: cc.Background(),
+					PaddingEnv: core.EnvEdges{Top: core.EnvSafeArea, Bottom: core.EnvSafeArea}},
+				Children: []core.Node{
+					hStack(core.Style{Padding: core.Symmetric(8, 14), Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+						core.Text{Content: "Settings", Style: core.Style{FontSize: 20, FontWeight: core.FontWeightBold, Color: cc.Text(), FlexGrow: 1}},
+						ui.Button{Text: "Done", Variant: ui.ButtonSecondary, TestID: "settings-done", OnPress: func() { open.Set(false) }},
+					}),
+					core.Scroll{
+						TestID:   "settings-scroll",
+						Style:    core.Style{FlexGrow: 1, MinHeight: core.Pt(0)},
+						Children: []core.Node{core.View{Style: core.Style{Gap: 12, Padding: core.All(14)}, Children: sections}},
+					},
+				},
+			}
+		})
+	}
 	// The settings are taller than a phone's window: the scroll keeps every
 	// section reachable there (and scrolls inside the dialog on desktops).
 	return ui.Dialog{
@@ -1503,6 +1610,15 @@ func blockRow(cx *core.Scope, b herd.Block, i int, family string, scale float32)
 	}
 }
 
+// narrowPlaceholder is the composer's hint: shorter on a phone, where the
+// full one would be cut off beside the buttons.
+func narrowPlaceholder(cx *core.Scope) string {
+	if cx.Env().Window().Width < 700 {
+		return "Message the agent, or /"
+	}
+	return "Message the agent, or / for commands"
+}
+
 func joinLines(lines []string) string {
 	out := ""
 	for i, l := range lines {
@@ -1527,7 +1643,7 @@ func composer(cx *core.Scope, store *herd.Store, draft *core.Signal[string], loo
 			Value:       draft.Get,
 			OnChange:    draft.Set,
 			OnSubmit:    func(string) { send() },
-			Placeholder: "Message the agent, or / for commands",
+			Placeholder: narrowPlaceholder(cx),
 			TestID:      "composer",
 			Style:       core.Style{FlexGrow: 1, FontFamily: look.chatFamily(), FontSize: core.Points(13 * look.chatMul())},
 		},

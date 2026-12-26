@@ -12,6 +12,7 @@ import (
 // Tabs: new tab, switch, close.
 func TestTabs(t *testing.T) {
 	app := startDemo(t)
+	openWorkspace(app)
 	if !app.Exists("id:tabs") {
 		t.Fatal("the tab strip is missing")
 	}
@@ -40,6 +41,7 @@ func TestTabs(t *testing.T) {
 // once every demo terminal is already shown.
 func TestSplitPanes(t *testing.T) {
 	app := startDemo(t)
+	openWorkspace(app)
 	// The demo opens t1 in chat mode; split right gives the new pane t2.
 	app.Press("id:split-right")
 	app.Settle()
@@ -48,14 +50,6 @@ func TestSplitPanes(t *testing.T) {
 	}
 	// The focused pane is t2 (grid); split down has no free demo terminal
 	// left after t2? t3 is free, so it gets t3.
-	// On a phone the open sidebar leaves little room for two panes; fold
-	// it, as a user would, then split the focused pane down.
-	if app.Exists("id:sidebar-toggle") {
-		app.Press("id:sidebar-toggle")
-	} else {
-		app.Press("role:button Machines and agents")
-	}
-	app.Settle()
 	app.Press("id:pane-t2")
 	app.Press("id:split-down")
 	app.Settle()
@@ -73,6 +67,7 @@ func TestSplitPanes(t *testing.T) {
 // The command palette opens, filters and runs: "Split right" adds a pane.
 func TestCommandPalette(t *testing.T) {
 	app := startDemo(t)
+	openWorkspace(app)
 	app.Press("id:palette-button")
 	app.Settle()
 	if !app.Exists("id:palette") {
@@ -146,6 +141,7 @@ func TestTextSize(t *testing.T) {
 // Renaming a tab: mod+shift+r opens the sheet, saving renames the tab.
 func TestRenameTab(t *testing.T) {
 	app := startDemo(t)
+	openWorkspace(app)
 	app.Key("mod+shift+r")
 	app.Settle()
 	if !app.Exists("id:rename-sheet") {
@@ -162,6 +158,7 @@ func TestRenameTab(t *testing.T) {
 // Ctrl+Tab cycles tabs.
 func TestCycleTabs(t *testing.T) {
 	app := startDemo(t)
+	openWorkspace(app)
 	app.Press("id:new-tab")
 	app.Settle()
 	if !app.Exists("id:tab-close-1") {
@@ -177,6 +174,7 @@ func TestCycleTabs(t *testing.T) {
 // Alt+arrow moves focus between split panes.
 func TestFocusPaneDirection(t *testing.T) {
 	app := startDemo(t)
+	openWorkspace(app)
 	app.Press("id:split-right")
 	app.Settle()
 	// After split-right focus is on t2; alt+left focuses t1, whose chat
@@ -235,6 +233,7 @@ func TestUnseenDone(t *testing.T) {
 // Peek opens an overlay and keeps the agent as a tab.
 func TestPeek(t *testing.T) {
 	app := startDemo(t)
+	openWorkspace(app)
 	app.Press("id:palette-button")
 	app.Settle()
 	app.Type("id:palette", "peek pi")
@@ -344,6 +343,7 @@ func TestLookSettings(t *testing.T) {
 // A layout preset rebuilds the active tab's splits.
 func TestLayoutPreset(t *testing.T) {
 	app := startDemo(t)
+	openWorkspace(app)
 	app.Press("id:palette-button")
 	app.Settle()
 	app.Type("id:palette", "2x2")

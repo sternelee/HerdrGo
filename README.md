@@ -98,9 +98,26 @@ With no core at all the **demo** stands in.
 The link is saved: the next launch connects on its own. A dropped link
 reconnects with backoff (1.5 s → 10 s) and the terminal re-attaches when
 the desktop is back. `HERDR_LINK=wss://…/c/<code>/nano` overrides the
-saved link (handy for `adb shell am start`). On touch screens the terminal
-shows its key bar (Esc, Tab, Ctrl, Alt, arrows…) above the software
-keyboard, and the Settings dialog scrolls.
+saved link (handy for `adb shell am start`).
+
+On a phone the app has its own layout and terminal behaviour:
+
+- **One screen at a time.** The herd list is the first screen (the sidebar,
+  expanded by default); picking an agent opens the workspace at the full
+  window width with a toggle back to the list. Settings is a full screen of
+  its own, and the desktop-only Relay section is left out on phones (a phone
+  cannot host a core; it only has *Connect to a desktop*).
+- **The phone never resizes the desktop's terminal.** A terminal has one
+  grid size in herdr-core, shared by every viewer. The desktop is the size
+  leader; the phone attaches at the core's current size and follows the
+  core's `size` events — so opening or closing anything on the phone (the
+  list, the keyboard, its own text size) never changes the terminal's width
+  on the desktop.
+- **Pan instead of shrink.** The phone draws the core's whole grid at the
+  user's text size; a finger drag pans right/down over it (a large desktop
+  terminal stays readable on a small screen). A fixed key bar under the
+  grid sends Esc, Tab, ^C, ^D, ^L and the arrows without needing the
+  software keyboard, and stays put while the grid pans.
 
 ## Run
 

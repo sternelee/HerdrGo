@@ -27,6 +27,8 @@ type attachState struct {
 
 	term *terminal.Terminal
 	conn *attachConn
+	// demo marks a demo screen: no core answers, so it reads as attached.
+	demo bool
 	// attachCols/Rows is the size the terminal.attach request carried
 	// (from OnFramed): the channel opens at that size, and the terminal's
 	// own later resize sends a Resize frame for the new size.
@@ -154,6 +156,8 @@ func (s *Store) GridStatus(address string) string {
 	att.mu.Lock()
 	defer att.mu.Unlock()
 	switch {
+	case att.demo:
+		return "attached"
 	case att.channel != 0 && !att.closed:
 		return "attached"
 	case att.closed:
@@ -190,6 +194,12 @@ func (s *Store) GridModes(address string) terminal.Modes {
 // cell metrics to divide it by; it turns that into cols and rows for the
 // core. Called from a view's OnLayout on the engine goroutine.
 func (s *Store) GridSize(address string, width, height, cellW, cellH float32) {
+	if s.RemoteLink() != "" {
+		// A phone is a follower: its terminal keeps the desktop's grid size
+		// whatever the phone's box is (the sidebar opening or closing must
+		// not resize the program on the desktop).
+		return
+	}
 	if width <= 0 || height <= 0 || cellW <= 0 || cellH <= 0 {
 		return
 	}
@@ -237,6 +247,9 @@ func (s *Store) GridSize(address string, width, height, cellW, cellH float32) {
 // The view has already resized the emulator and told the core, so this
 // only keeps the store's remembered box current.
 func (s *Store) GridResized(address string, cols, rows int) {
+	if s.RemoteLink() != "" {
+		return
+	}
 	if cols <= 0 || rows <= 0 {
 		return
 	}
@@ -414,14 +427,27 @@ func (s *Store) startAttach(address string) {
 	if s.atts == nil {
 		s.atts = map[string]*attachState{}
 	}
-	sz, known := s.sizes[address]
-	cols, rows := sz[0], sz[1]
-	if !known {
-		// No box yet: GridSize will start the attach once it has one.
-		return
+	follower := s.RemoteLink() != ""
+	var cols, rows int
+	if follower {
+		// The phone attaches at the core's current size, so attaching
+		// itself does not resize the program; it follows every size change
+		// the desktop's viewer makes from then on.
+		cols, rows = s.terminalColsRows(address)
+		if cols <= 0 || rows <= 0 {
+			cols, rows = 100, 30
+		}
+	} else {
+		sz, known := s.sizes[address]
+		if !known {
+			// No box yet: GridSize will start the attach once it has one.
+			return
+		}
+		cols, rows = sz[0], sz[1]
 	}
 	att := &attachState{address: address, conn: newAttachConn()}
-	term, err := terminal.New(terminal.Options{
+	att.conn.follower = follower
+	opts := terminal.Options{
 		Conn: att.conn,
 		OnOutput: func([]byte) {
 			s.post(func() {
@@ -432,7 +458,13 @@ func (s *Store) startAttach(address string) {
 				s.bumpGrid(att)
 			})
 		},
-	})
+	}
+	if follower {
+		// The screen keeps the core's size: a box change (the phone
+		// rotating, the keyboard opening) must not resize it.
+		opts.ResizeByConn = true
+	}
+	term, err := terminal.New(opts)
 	if err != nil {
 		return
 	}
@@ -446,6 +478,7 @@ func (s *Store) startAttach(address string) {
 	demo := s.demo
 	s.mu.Unlock()
 	if demo {
+		att.demo = true
 		att.conn.push(demoOutput(address))
 		s.paint(att)
 		return
@@ -453,6 +486,7 @@ func (s *Store) startAttach(address string) {
 	// The local core, or the phone link the store dials.
 	open := s.opener()
 	if open == nil {
+		att.demo = true
 		att.conn.push(demoOutput(""))
 		s.paint(att)
 		return
@@ -497,7 +531,8 @@ func (s *Store) startAttach(address string) {
 					c, r = s.attachedSize(att)
 				}
 				// The channel opened at the size terminal.attach carried;
-				// Open sends a different wanted size at once.
+				// Open sends a different wanted size at once (a follower
+				// only records it).
 				att.conn.Open(c, r)
 				// Adopt the core's size only when it differs from what
 				// the emulator already holds; with the initial run carrying
@@ -506,6 +541,7 @@ func (s *Store) startAttach(address string) {
 					if c, r := att.term.Size(); c != t.Cols || r != t.Rows {
 						att.term.Resize(t.Cols, t.Rows)
 					}
+					s.GridDimsRev.Update(func(n int) int { return n + 1 })
 				}
 				s.bumpGrid(att)
 			})
@@ -528,6 +564,7 @@ func (s *Store) startAttach(address string) {
 				if att.term != nil {
 					att.term.Resize(int(cols), int(rows))
 				}
+				s.GridDimsRev.Update(func(n int) int { return n + 1 })
 				// Follow the size the core holds without echoing a Resize
 				// back, whether the core says this viewer leads or another
 				// does: the echo would feed back into size control.
@@ -566,6 +603,31 @@ func (s *Store) startAttach(address string) {
 	att.mu.Unlock()
 	att.conn.setStream(stream)
 	stream.Hello()
+}
+
+// TerminalDims is the size the core reports for a terminal in its list
+// (0, 0 when unknown): a phone's follower view uses it before its first
+// attach reply arrives.
+func (s *Store) TerminalDims(address string) (int, int) { return s.terminalColsRows(address) }
+
+// terminalColsRows is the current size the core reports for a terminal.
+func (s *Store) terminalColsRows(address string) (int, int) {
+	for _, t := range s.Terminals.Get() {
+		if t.Address == address {
+			return t.Cols, t.Rows
+		}
+	}
+	return 0, 0
+}
+
+// GridDims is an attached terminal's grid size (cols, rows): the core's
+// size, which a phone follows. (0, 0) when nothing is attached.
+func (s *Store) GridDims(address string) (int, int) {
+	att := s.atts[address]
+	if att == nil || att.term == nil {
+		return 0, 0
+	}
+	return att.term.Size()
 }
 
 // attachedSize is the terminal's size at attach time.
