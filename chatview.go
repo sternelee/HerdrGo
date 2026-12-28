@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/base/textview"
 	"github.com/nsgo-dev/nsgo/base/textview/highlight"
 	"github.com/nsgo-dev/nsgo/core"
@@ -24,6 +23,13 @@ import (
 // the composer's measurements outlive the view switching to the terminal
 // and back.
 var chatStates = map[string]*chat.ConversationState{}
+
+// resetChatState starts the conversation and command-menu state fresh for
+// a new root (one app per process, several roots in tests).
+func resetChatState() {
+	chatStates = map[string]*chat.ConversationState{}
+	slashStates = map[string]*slashState{}
+}
 
 func chatState(cx *core.Scope, address string) *chat.ConversationState {
 	if s, ok := chatStates[address]; ok {
@@ -148,12 +154,16 @@ func chatStyles(cx *core.Scope) func(textview.Part) core.Style {
 func chatConversation(cx *core.Scope, store *herd.Store, address string) core.Node {
 	state := chatState(cx, address)
 	return chat.Conversation{
-		State:        state,
-		TestID:       "transcript",
-		JumpLabel:    "Jump to latest",
-		ContentWidth: 820,
+		State:     state,
+		TestID:    "transcript",
+		JumpLabel: "Jump to latest",
 		Children: []core.Node{core.Dynamic(func(cx *core.Scope) core.Node {
 			store.Age.Get()
+			if !store.ScreenLoaded(address) {
+				// The first read is on its way: draw nothing rather than an
+				// empty state that would flash and go.
+				return core.View{}
+			}
 			tr := herd.ParseTranscript(store.ScreenOf(address))
 			if len(tr.Turns) == 0 {
 				return core.Text{Content: "No messages yet.", Style: core.Style{FontSize: 13, Color: ui.ColorsOf(cx).Muted(), Padding: core.Symmetric(24, 0)}}
@@ -349,38 +359,218 @@ func toolIcon(text string) func() *core.SVG {
 	return lucide.Wrench
 }
 
-// chatComposer is the composer: the draft, "/" commands, Send and Stop.
+// slashState is the slash-command menu's state per agent address: the
+// highlighted row, the draft Escape closed it at, and the composer's ref
+// so accepting a command puts the focus back in the editor.
+type slashState struct {
+	index       *core.Signal[int]
+	dismissedAt *core.Signal[string]
+	ref         *core.Ref
+}
+
+var slashStates = map[string]*slashState{}
+
+func slashStateOf(cx *core.Scope, address string) *slashState {
+	if s, ok := slashStates[address]; ok {
+		return s
+	}
+	s := &slashState{
+		index:       core.NewSignal(cx, 0),
+		dismissedAt: core.NewSignal(cx, ""),
+		ref:         &core.Ref{},
+	}
+	slashStates[address] = s
+	return s
+}
+
+// slashQuery is the draft's command query when the composer holds a
+// command being typed: "/" alone is "", "/rev" is "rev". ok is false when
+// the draft is not a command (it has text before the slash or a space
+// after it, so the command's arguments are being typed).
+func slashQuery(draft string) (query string, ok bool) {
+	if !strings.HasPrefix(draft, "/") || strings.ContainsAny(draft, " \t\n") {
+		return "", false
+	}
+	return draft[1:], true
+}
+
+// matchCommands filters the command list by query: a name that starts
+// with it, or, when none does, a name that contains it.
+func matchCommands(commands []slashCommand, query string) []slashCommand {
+	if query == "" {
+		return commands
+	}
+	q := strings.ToLower(query)
+	var prefix, contains []slashCommand
+	for _, c := range commands {
+		name := strings.ToLower(c.name)
+		switch {
+		case strings.HasPrefix(name, q):
+			prefix = append(prefix, c)
+		case strings.Contains(name, q):
+			contains = append(contains, c)
+		}
+	}
+	if len(prefix) > 0 {
+		return prefix
+	}
+	return contains
+}
+
+// chatComposer is the composer: the draft, the slash-command menu that
+// opens above the card while a "/" command is typed, Send and Stop.
 func chatComposer(cx *core.Scope, store *herd.Store, address string, draft *core.Signal[string], state *chat.ConversationState) core.Node {
 	// The agent is working while its last turn has no summary line yet;
 	// the terminal prints one when the turn ends.
 	running := func() bool { return herd.ParseTranscript(store.ScreenOf(address)).Running() }
+	st := slashStateOf(cx, address)
 	commands := agentCommands(store, address)
-	return chat.Composer{
-		Draft: draft.Get, OnDraftChange: draft.Set,
+
+	accept := func(c slashCommand, run bool) {
+		if run {
+			draft.Set("/" + c.name)
+			sendDraft(store, draft, address)
+		} else {
+			draft.Set("/" + c.name + " ")
+		}
+		st.index.Set(0)
+		st.ref.Focus()
+	}
+
+	field := chat.Composer{
+		Draft: draft.Get,
+		OnDraftChange: func(v string) {
+			// Typing filters the list: start again at the first row and
+			// reopen a menu Escape closed.
+			st.index.Set(0)
+			st.dismissedAt.Set("")
+			draft.Set(v)
+		},
 		Label: "Message", PlaceholderFunc: func() string { return narrowPlaceholder(cx) },
 		SendLabel: "Send", StopLabel: "Stop",
 		Running: running,
 		OnSend:  func() { sendDraft(store, draft, address) },
 		OnStop:  func() { store.Interrupt(address) },
-		Triggers: []chat.Trigger{{
-			Text: "/", AtStart: true, Label: "Commands",
-			Suggest: func(query string) []chat.Suggestion {
-				var rows []chat.Suggestion
-				for _, c := range commands {
-					if strings.HasPrefix(c.name, query) || strings.Contains(c.name, query) {
-						rows = append(rows, chat.Suggestion{SuggestItem: base.SuggestItem{ID: c.name, Label: "/" + c.name, Detail: c.desc}, Icon: lucide.Slash})
-					}
-				}
-				return rows
-			},
-			OnAccept: func(row chat.Suggestion, _ int) string { return "/" + row.ID + " " },
-		}},
 		Accessory: func(cx *core.Scope) core.Node {
 			muted := ui.ColorsOf(cx).Muted()
-			return ui.Text("Tab ↹ to accept · / for commands", 11, ui.Regular, func() core.Color { return muted })
+			return ui.Text("Type / for commands", 11, ui.Regular, func() core.Color { return muted })
 		},
+		Ref:    st.ref,
 		State:  state,
 		TestID: "composer",
+	}
+
+	menu := core.Show{
+		When: func() bool {
+			q, ok := slashQuery(draft.Get())
+			if !ok || draft.Get() == st.dismissedAt.Get() {
+				return false
+			}
+			return len(matchCommands(commands, q)) > 0
+		},
+		Then: func(cx *core.Scope) core.Node {
+			return core.Dynamic(func(cx *core.Scope) core.Node {
+				q, _ := slashQuery(draft.Get())
+				rows := matchCommands(commands, q)
+				highlighted := func() int {
+					i := st.index.Get()
+					if i < 0 {
+						return 0
+					}
+					if i >= len(rows) {
+						return len(rows) - 1
+					}
+					return i
+				}
+				cx.OnKeyWith("down", core.KeyOptions{When: core.KeyAlways, Repeat: true}, func() {
+					st.index.Set((highlighted() + 1) % len(rows))
+				})
+				cx.OnKeyWith("up", core.KeyOptions{When: core.KeyAlways, Repeat: true}, func() {
+					st.index.Set((highlighted() - 1 + len(rows)) % len(rows))
+				})
+				cx.OnKeyWith("tab", core.KeyOptions{When: core.KeyAlways}, func() {
+					accept(rows[highlighted()], false)
+				})
+				cx.OnKeyWith("enter", core.KeyOptions{When: core.KeyAlways}, func() {
+					accept(rows[highlighted()], true)
+				})
+				cx.OnKeyWith("escape", core.KeyOptions{When: core.KeyAlways}, func() {
+					st.dismissedAt.Set(draft.Get())
+					st.ref.Focus()
+				})
+				return slashMenu(cx, rows, highlighted, func(i int) { accept(rows[i], true) })
+			})
+		},
+	}
+
+	return core.View{Style: core.Style{Direction: core.Column, Gap: 6}, Children: []core.Node{menu, field}}
+}
+
+// slashMenu is the command list above the composer: a titled panel with
+// one row per command (icon, name, description), the highlighted row
+// tinted, and a key hint along the bottom.
+func slashMenu(cx *core.Scope, rows []slashCommand, highlighted func() int, run func(i int)) core.Node {
+	c := ui.ColorsOf(cx)
+	items := make([]core.Node, 0, len(rows))
+	for idx, cmd := range rows {
+		idx, cmd := idx, cmd
+		iconTint := func() core.Color {
+			if idx == highlighted() {
+				return c.Accent()
+			}
+			return c.Muted()
+		}
+		badge := core.View{
+			StyleFunc: func() core.Style {
+				bg := c.Raised()
+				if idx == highlighted() {
+					bg = ui.Alpha(c.Accent(), 0.14)
+				}
+				return core.Style{Width: core.Pt(22), Height: core.Pt(22), CornerRadius: 6,
+					AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Background: bg}
+			},
+			Children: []core.Node{ui.Icon(lucide.Terminal, 12, iconTint)},
+		}
+		row := core.View{
+			TestID:  "slash-row-" + cmd.name,
+			OnPress: func(core.PressEvent) { run(idx) },
+			StyleFunc: func() core.Style {
+				st := core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10,
+					Padding: core.Symmetric(5, 8), CornerRadius: 7}
+				if idx == highlighted() {
+					st.Background = ui.Alpha(c.Accent(), 0.10)
+				}
+				return st
+			},
+			Children: []core.Node{
+				badge,
+				core.Text{Content: "/" + cmd.name, Style: core.Style{FontFamily: ui.Mono, FontSize: 13, FontWeight: ui.Semibold, Color: c.Text()}, MaxLines: 1},
+				core.Text{Content: cmd.desc, Style: core.Style{FontSize: 12, Color: c.Muted(), FlexGrow: 1, FlexShrink: core.Shrink(1)}, MaxLines: 1},
+				core.Show{When: func() bool { return idx == highlighted() }, Then: func(cx *core.Scope) core.Node {
+					return ui.Icon(lucide.CornerDownLeft, 13, func() core.Color { return c.Muted() })
+				}},
+			},
+		}
+		items = append(items, row)
+	}
+	header := core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, Padding: core.Symmetric(4, 8)}, Children: []core.Node{
+		ui.Icon(lucide.Command, 12, func() core.Color { return c.Muted() }),
+		ui.Text("Commands", 11, ui.Semibold, func() core.Color { return c.Muted() }),
+		core.View{Style: core.Style{FlexGrow: 1}},
+		ui.Text("↑↓ choose · Tab complete · ↵ run · Esc close", 11, ui.Regular, func() core.Color { return c.Muted() }),
+	}}
+	return core.View{
+		TestID: "slash-commands",
+		Style: core.Style{Background: c.Surface(), BorderWidth: 1, BorderColor: c.Border(), CornerRadius: 12,
+			Padding: core.All(5), Gap: 1, Overflow: core.Hidden},
+		Children: []core.Node{
+			header,
+			// The list scrolls past a bound so a phone keeps some of the
+			// transcript in view while the menu is open.
+			core.Scroll{Style: core.Style{MaxHeight: core.Pt(320)}, Children: []core.Node{
+				core.View{Style: core.Style{Direction: core.Column, Gap: 1}, Children: items},
+			}},
+		},
 	}
 }
 

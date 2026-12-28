@@ -386,3 +386,23 @@ func TestCloseFinishedPaneRemovesWithoutKill(t *testing.T) {
 		t.Fatalf("finished t1 was killed: %s", got)
 	}
 }
+
+// ScreenLoaded reports whether a terminal's screen has been read, so the
+// chat view can wait for the first read instead of flashing "No messages
+// yet." while it is on its way.
+func TestScreenLoaded(t *testing.T) {
+	clk := core.NewManualClock(time.Now())
+	eng := newAFEngine(t, clk)
+	var st *Store
+	eng.do(func() { st = NewStore(eng.cx) })
+	if st.ScreenLoaded("t1") {
+		t.Fatal("a new store reports a screen loaded")
+	}
+	eng.do(func() { st.setScreen("t1", "❯ hi") })
+	if !st.ScreenLoaded("t1") || st.ScreenOf("t1") != "❯ hi" {
+		t.Fatalf("loaded %v, screen %q", st.ScreenLoaded("t1"), st.ScreenOf("t1"))
+	}
+	if st.ScreenLoaded("t2") {
+		t.Fatal("another terminal's screen leaked in")
+	}
+}

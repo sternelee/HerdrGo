@@ -86,9 +86,10 @@ func TestSelectAndSend(t *testing.T) {
 	}
 }
 
-// The composer offers slash commands after "/" at the start of the draft,
-// and accepting one inserts it; a command HerdrGo runs itself (the
-// terminal) does not reach the agent.
+// The composer opens the slash-command menu above the card after "/" at
+// the start of the draft; typing filters it, Tab completes the highlighted
+// command into the draft, Enter runs the chosen one, and a command
+// HerdrGo runs itself (the terminal) never reaches the agent.
 func TestComposerSlashCommands(t *testing.T) {
 	t.Setenv("HERDR_DEMO", "1")
 	t.Setenv("HERDR_RELAY", "off")
@@ -97,19 +98,25 @@ func TestComposerSlashCommands(t *testing.T) {
 	app.Press("id:agent-t1")
 	app.Settle()
 	app.Type("id:composer-input", "/")
-	app.WaitUntil(3*time.Second, func() bool { return app.Exists("id:composer-suggestions") })
-	if !app.Exists("text:/clear") {
-		t.Fatal("the command list is missing /clear")
+	app.WaitUntil(3*time.Second, func() bool { return app.Exists("id:slash-commands") })
+	if !app.Exists("testid:slash-row-clear") && !app.Exists("text:/clear") {
+		t.Fatal("the command menu is missing /clear")
 	}
 	app.Type("id:composer-input", "ter")
 	app.Settle()
-	if app.Exists("text:/clear") {
-		t.Fatal("the list did not narrow to /terminal")
+	if app.Exists("id:slash-row-clear") {
+		t.Fatal("the menu did not narrow to /terminal")
+	}
+	if !app.Exists("id:slash-row-terminal") {
+		t.Fatal("the menu is missing /terminal")
 	}
 	app.Key("tab")
 	app.Settle()
 	if got := app.Find("id:composer-input").Text; got != "/terminal " {
-		t.Fatalf("after accept the draft reads %q", got)
+		t.Fatalf("after Tab the draft reads %q", got)
+	}
+	if app.Exists("id:slash-commands") {
+		t.Fatal("the menu stayed open after completion")
 	}
 	// /terminal is HerdrGo's own: sending it shows the grid and sends
 	// nothing to the agent, so the transcript gains no prompt.
@@ -120,6 +127,40 @@ func TestComposerSlashCommands(t *testing.T) {
 	}
 	if app.Exists("text:/terminal") {
 		t.Fatal("a local command reached the transcript")
+	}
+}
+
+// Escape closes the slash menu, and typing reopens it; Enter on the
+// highlighted row runs it (here the local /terminal) without a second
+// confirmation.
+func TestSlashMenuKeys(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	app := startDemo(t)
+	app.Press("id:agent-t1")
+	app.Settle()
+	app.Type("id:composer-input", "/")
+	app.WaitUntil(3*time.Second, func() bool { return app.Exists("id:slash-commands") })
+	app.Key("escape")
+	app.Settle()
+	if app.Exists("id:slash-commands") {
+		t.Fatal("Escape did not close the command menu")
+	}
+	// Typing reopens the menu and filters it down to /terminal.
+	app.Type("id:composer-input", "terminal")
+	app.WaitUntil(3*time.Second, func() bool { return app.Exists("id:slash-row-terminal") })
+	if app.Exists("id:slash-row-clear") {
+		t.Fatal("reopened menu was not filtered")
+	}
+	app.WaitUntil(3*time.Second, func() bool { return app.Exists("id:slash-row-terminal") })
+	app.Key("enter")
+	app.Settle()
+	if !app.Exists("id:grid") {
+		t.Fatal("Enter on /terminal did not run it")
+	}
+	if app.Exists("id:slash-commands") {
+		t.Fatal("the menu stayed open after running the command")
 	}
 }
 

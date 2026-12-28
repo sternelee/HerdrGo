@@ -1847,6 +1847,15 @@ func (s *Store) ScreenOf(address string) string {
 	return s.screens[address]
 }
 
+// ScreenLoaded reports whether address's screen has been read yet, so the
+// chat view can wait for it instead of flashing its empty state.
+func (s *Store) ScreenLoaded(address string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.screens[address]
+	return ok
+}
+
 // Terminal is address's terminal, zero when the core has not listed it.
 func (s *Store) Terminal(address string) Terminal {
 	for _, t := range s.Terminals.Get() {

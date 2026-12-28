@@ -105,6 +105,7 @@ func Root(cx *core.Scope) core.Node {
 	gridPans = map[string]*gridPan{}
 	splitStates = map[string]*splitState{}
 	paneWidths = map[string]*core.Signal[float32]{}
+	resetChatState()
 	registerFonts(cx)
 	setConfigRoot(cx)
 	winframe.FillWorkArea(cx)
