@@ -7,6 +7,7 @@ package main
 
 import (
 	"fmt"
+	"hash/fnv"
 	"strings"
 	"time"
 
@@ -78,11 +79,14 @@ func agentCommands(store *herd.Store, address string) []slashCommand {
 }
 
 // chatMarkdown is a reply's Markdown, selectable, with code blocks that
-// carry a copy action and links that open outside the app.
-func chatMarkdown(cx *core.Scope, md func() string) core.Node {
+// carry a copy action and links that open outside the app. streaming
+// keeps the parser incremental so a reply arriving while the agent works
+// only renders the block it is writing.
+func chatMarkdown(cx *core.Scope, md func() string, streaming bool) core.Node {
 	hl := highlight.New(cx)
 	return core.Dynamic(func(cx *core.Scope) core.Node {
 		return textview.TextView{MarkdownFunc: md, Selectable: true, OpenLinks: true,
+			Options:              textview.Options{Streaming: streaming},
 			NoCodeBlockScrollbar: true, NoDrawingScrollbar: true, NoTableScrollbar: true,
 			StyleOf: chatStyles(cx), Highlighter: hl,
 			CodeBlockActions: []textview.CodeAction{{ID: textview.CopyAction, Label: "Copy"}}}
@@ -150,36 +154,101 @@ func chatStyles(cx *core.Scope) func(textview.Part) core.Style {
 	return func(p textview.Part) core.Style { return styles()[p] }
 }
 
+// turnItem identifies one turn in the transcript's keyed list: the index
+// keeps its row, and the revision changes only when the turn's content
+// does, so a streaming last turn rebuilds alone while the completed ones
+// stay mounted (their Markdown is not parsed again on every poll).
+type turnItem struct {
+	Index   int
+	Rev     uint64
+	Running bool
+	Name    string
+}
+
+// turnData is what a turn's row reads when it builds: the latest parsed
+// turns, replaced as the screen changes. It is plain memory, not a signal,
+// so a row that does not rebuild reads no reactive dependency.
+type turnData struct {
+	turns []herd.Turn
+	glyph func() *core.SVG
+}
+
+// turnRev hashes a turn's content so a row rebuilds only when it changed.
+func turnRev(tu *herd.Turn) uint64 {
+	h := fnv.New64a()
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\x00%d\x00%v\x00%v\x00", tu.Prompt, tu.Thought, tu.Final, tu.Elapsed, tu.Spent, tu.Done, tu.Failed)
+	for _, st := range tu.Steps {
+		fmt.Fprintf(h, "%d\x00%v\x00%v\x00%s\x00%s\x00%s\x00", st.Kind, st.Failed, st.Copy, st.Text, st.Lang, strings.Join(st.Output, "\n"))
+	}
+	return h.Sum64()
+}
+
 // chatConversation is the open agent's transcript as turns.
 func chatConversation(cx *core.Scope, store *herd.Store, address string) core.Node {
 	state := chatState(cx, address)
+	data := &turnData{}
+	items := func() []turnItem {
+		store.Age.Get()
+		if !store.ScreenLoaded(address) {
+			data.turns = nil
+			return nil
+		}
+		tr := herd.ParseTranscript(store.ScreenOf(address))
+		data.turns = tr.Turns
+		// Read the agent's name and glyph here, in the reactive items
+		// pass, so a turn's row holds a static func and does not watch
+		// the terminal list itself (which updates as the agent prints).
+		name := terminalDisplayName(store.Terminal(address))
+		if name == "" {
+			name = address
+		}
+		svg := terminalGlyph(store, address)
+		data.glyph = func() *core.SVG { return svg }
+		out := make([]turnItem, len(tr.Turns))
+		running := tr.Running()
+		for i := range tr.Turns {
+			out[i] = turnItem{Index: i, Rev: turnRev(&tr.Turns[i]), Running: running && i == len(tr.Turns)-1, Name: name}
+		}
+		return out
+	}
 	return chat.Conversation{
 		State:     state,
 		TestID:    "transcript",
 		JumpLabel: "Jump to latest",
-		Children: []core.Node{core.Dynamic(func(cx *core.Scope) core.Node {
-			store.Age.Get()
-			if !store.ScreenLoaded(address) {
-				// The first read is on its way: draw nothing rather than an
-				// empty state that would flash and go.
-				return core.View{}
-			}
-			tr := herd.ParseTranscript(store.ScreenOf(address))
-			if len(tr.Turns) == 0 {
-				return core.Text{Content: "No messages yet.", Style: core.Style{FontSize: 13, Color: ui.ColorsOf(cx).Muted(), Padding: core.Symmetric(24, 0)}}
-			}
-			turns := make([]core.Node, 0, len(tr.Turns))
-			for i := range tr.Turns {
-				tu := &tr.Turns[i]
-				turns = append(turns, chatTurn(state, store, address, tu, i == len(tr.Turns)-1 && tr.Running()))
-			}
-			return core.View{Style: core.Style{Direction: core.Column, Gap: 24}, Children: turns}
-		})},
+		Children: []core.Node{
+			// Only the empty state when the screen has been read and holds
+			// no turn yet: before the first read nothing shows, so the view
+			// does not flash "No messages yet.".
+			core.Show{
+				When: func() bool {
+					store.Age.Get()
+					if !store.ScreenLoaded(address) {
+						return false
+					}
+					return len(herd.ParseTranscript(store.ScreenOf(address)).Turns) == 0
+				},
+				Then: func(cx *core.Scope) core.Node {
+					return core.Text{Content: "No messages yet.", Style: core.Style{FontSize: 13, Color: ui.ColorsOf(cx).Muted(), Padding: core.Symmetric(24, 0)}}
+				},
+			},
+			core.Each(items,
+				func(it turnItem) int { return it.Index },
+				func(cx *core.Scope, item func() turnItem, _ func() int) core.Node {
+					it := item()
+					if it.Index < 0 || it.Index >= len(data.turns) {
+						return core.View{}
+					}
+					return chatTurn(state, store, address, &data.turns[it.Index], it.Running, it.Name, data.glyph)
+				}),
+		},
 	}
 }
 
-// chatTurn is one prompt and its response.
-func chatTurn(state *chat.ConversationState, store *herd.Store, address string, tu *herd.Turn, running bool) chat.Turn {
+// chatTurn is one prompt and its response. name and glyph are the agent's
+// own, read when the row builds so the row subscribes to no terminal
+// signal of its own (which would rebuild every turn on each terminal
+// update while an agent prints).
+func chatTurn(state *chat.ConversationState, store *herd.Store, address string, tu *herd.Turn, running bool, name string, glyph func() *core.SVG) chat.Turn {
 	steps := turnSteps(tu)
 	thought := tu.Thought
 	elapsed := time.Duration(tu.Elapsed) * time.Second
@@ -187,13 +256,15 @@ func chatTurn(state *chat.ConversationState, store *herd.Store, address string, 
 	if running {
 		status = chat.Running
 	}
-	name := terminalDisplayName(store.Terminal(address))
+	if name == "" {
+		name = address
+	}
 	return chat.Turn{
 		Status:       func() chat.Status { return status },
 		Conversation: state,
 		TestID:       "turn",
 		User:         chat.Author{Name: "You"},
-		Agent:        chat.Author{Name: name, Icon: func() *core.SVG { return terminalGlyph(store, address) }},
+		Agent:        chat.Author{Name: name, Icon: glyph},
 		Prompt: func(cx *core.Scope) core.Node {
 			if tu.Prompt == "" {
 				return nil
@@ -217,7 +288,7 @@ func chatTurn(state *chat.ConversationState, store *herd.Store, address string, 
 			return "Worked for " + shortDuration(elapsed)
 		},
 		Working:  func() string { return "Working" },
-		Final:    func(cx *core.Scope) core.Node { return chatMarkdown(cx, func() string { return tu.Final }) },
+		Final:    func(cx *core.Scope) core.Node { return chatMarkdown(cx, func() string { return tu.Final }, running) },
 		HasFinal: func() bool { return tu.Final != "" },
 		Footer: func(cx *core.Scope) core.Node {
 			if tu.Failed && tu.Final != "" {
@@ -264,7 +335,7 @@ func turnSteps(tu *herd.Turn) func() []chat.Step {
 			flush()
 			text := s.Text
 			steps = append(steps, chat.Step{ID: fmt.Sprintf("prose-%d", i), Message: func(cx *core.Scope) core.Node {
-				return chatMarkdown(cx, func() string { return text })
+				return chatMarkdown(cx, func() string { return text }, false)
 			}})
 		case herd.Tool:
 			a := chat.Activity{ID: fmt.Sprintf("tool-%d", i), Icon: toolIcon(s.Text), Action: toolAction(s.Text), Detail: toolDetail(s.Text), Status: chat.Completed, Mono: true, MaxHeight: 280}
@@ -282,7 +353,7 @@ func turnSteps(tu *herd.Turn) func() []chat.Step {
 			text, lang := s.Text, s.Lang
 			activities = append(activities, chat.Activity{ID: fmt.Sprintf("code-%d", i), Icon: lucide.FileCode, Action: "Wrote " + lang, Status: chat.Completed, Mono: true, MaxHeight: 280,
 				Content: func(cx *core.Scope) core.Node {
-					return chatMarkdown(cx, func() string { return "```" + lang + "\n" + text + "\n```" })
+					return chatMarkdown(cx, func() string { return "```" + lang + "\n" + text + "\n```" }, false)
 				}})
 		}
 	}

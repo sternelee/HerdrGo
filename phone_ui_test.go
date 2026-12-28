@@ -43,6 +43,15 @@ type fakePhoneCore struct {
 	resizes [][2]int
 	// events is the events connection's stream, to push notifications.
 	events *wsStream
+	// readText is what terminal.read answers, when set.
+	readText string
+}
+
+// setReadText sets the screen terminal.read returns.
+func (f *fakePhoneCore) setReadText(text string) {
+	f.mu.Lock()
+	f.readText = text
+	f.mu.Unlock()
 }
 
 // dropAll closes every live link (a network drop or the desktop going
@@ -213,8 +222,14 @@ func (f *fakePhoneCore) servePlain(st *wsStream) {
 			st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID,
 				"error": map[string]any{"code": -32000, "message": "no doc"}})
 		case "terminal.read":
+			f.mu.Lock()
+			text := f.readText
+			f.mu.Unlock()
+			if text == "" {
+				text = "❯ hi\nworking"
+			}
 			st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID,
-				"result": map[string]any{"text": "❯ hi\nworking"}})
+				"result": map[string]any{"text": text}})
 		default:
 			if msg.ID != 0 {
 				st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})

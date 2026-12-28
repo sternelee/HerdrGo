@@ -56,6 +56,7 @@ func Parse(screen string) []Block {
 	lang := ""
 	prevBlank := true
 	hookReport := false
+	inNotice := false
 
 	flushProse := func() {
 		if len(prose) > 0 {
@@ -65,10 +66,20 @@ func Parse(screen string) []Block {
 	}
 	for _, line := range lines {
 		trimmed := strings.TrimRight(line, " \t")
+		// TUI agents indent their markers by a column (pi's " ❯", " ●",
+		// "   └"); the marker is what starts the line once the screen's
+		// own left margin is taken off.
+		lead := strings.TrimLeft(trimmed, " ")
 		wasBlank := prevBlank
 		prevBlank = trimmed == ""
 		switch {
-		case strings.HasPrefix(trimmed, "```"):
+		case inNotice:
+			// The package-updates notice a TUI agent draws between two
+			// rules is the agent's own, not the conversation's.
+			if isRule(lead) {
+				inNotice = false
+			}
+		case strings.HasPrefix(lead, "```"):
 			if inFence {
 				inFence = false
 				if len(fence) > 0 {
@@ -78,13 +89,18 @@ func Parse(screen string) []Block {
 			} else {
 				flushProse()
 				inFence = true
-				lang = strings.TrimSpace(strings.TrimPrefix(trimmed, "```"))
+				lang = strings.TrimSpace(strings.TrimPrefix(lead, "```"))
 			}
 		case inFence:
 			fence = append(fence, line)
-		case strings.HasPrefix(trimmed, "❯") || strings.HasPrefix(trimmed, ">"):
+		case isRule(lead):
 			flushProse()
-			if text := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(trimmed, "❯"), ">")); text != "" {
+		case strings.HasPrefix(lead, "Package Updates Available"):
+			flushProse()
+			inNotice = true
+		case isUserMarker(lead):
+			flushProse()
+			if text := userText(lead); text != "" {
 				blocks = append(blocks, Block{Kind: User, Text: text})
 			}
 		case isPromptBubble(line, wasBlank):
@@ -92,61 +108,75 @@ func Parse(screen string) []Block {
 			// blank lines around it; the ❯ marker is the scrollback's.
 			flushProse()
 			blocks = append(blocks, Block{Kind: User, Text: strings.TrimSpace(trimmed)})
-		case strings.HasPrefix(trimmed, "⏺"):
+		case strings.HasPrefix(lead, "⏺") || strings.HasPrefix(lead, "●") || strings.HasPrefix(lead, "•"):
 			flushProse()
-			text := strings.TrimSpace(strings.TrimPrefix(trimmed, "⏺"))
-			if isToolCall(text) {
+			text := strings.TrimSpace(strings.TrimLeft(lead, "⏺●• "))
+			if isSpinner(lead) {
+				// codex's working line, "• Working (1s)".
+			} else if isToolCall(text) {
+				text = toolLabel(text)
 				blocks = append(blocks, Block{Kind: Tool, Text: text})
 			} else {
-				// The agent's reply is also marked ⏺; its first line starts
-				// the reply's prose, which the wrapped lines continue.
+				// The agent's reply carries the same bullet as its tools;
+				// its first line starts the reply's prose, which the
+				// wrapped lines continue.
 				prose = append(prose, text)
 			}
-		case hookReport && (strings.HasPrefix(strings.TrimSpace(trimmed), "⎿") || strings.HasPrefix(strings.TrimSpace(trimmed), "└")):
-			// A line under the hook report: a failed one marks the turn.
+		case strings.HasPrefix(lead, "∴"):
+			// pi's reasoning line, "∴ Thinking: ...".
 			flushProse()
-			if strings.Contains(trimmed, "failed") || strings.Contains(trimmed, "error") {
-				blocks = append(blocks, Block{Kind: ToolOut, Lines: []string{strings.TrimSpace(trimmed)}, Failed: true, Meta: true})
-			}
-		case strings.HasPrefix(trimmed, "⎿"):
-			flushProse()
-			text := strings.TrimSpace(strings.TrimPrefix(trimmed, "⎿"))
-			if n := len(blocks); n > 0 && blocks[n-1].Kind == ToolOut {
-				blocks[n-1].Lines = append(blocks[n-1].Lines, text)
-				blocks[n-1].Failed = blocks[n-1].Failed || strings.Contains(text, "⚠") || strings.Contains(text, "No such file")
-			} else {
-				b := Block{Kind: ToolOut, Lines: []string{text}, Copy: true}
-				b.Failed = strings.Contains(text, "⚠") || strings.Contains(text, "No such file") || strings.HasPrefix(text, "Error:")
-				blocks = append(blocks, b)
-			}
-		case isSummaryLine(trimmed) || isUsageLine(trimmed):
-			// A turn's summary and the usage footer that follows it.
-			flushProse()
-			b := Block{Kind: Prose, Text: trimmed, Meta: true, Elapsed: elapsedOf(trimmed), Spent: spentOf(trimmed)}
-			blocks = append(blocks, b)
-		case strings.HasPrefix(trimmed, "✻"), strings.HasPrefix(trimmed, "✽"), strings.HasPrefix(trimmed, "·"):
-			// Claude Code's thinking bullets.
-			flushProse()
-			text := strings.TrimSpace(strings.TrimLeft(trimmed, "✻✽· "))
+			text := strings.TrimSpace(strings.TrimLeft(strings.TrimPrefix(lead, "∴"), " "))
 			if n := len(blocks); n > 0 && blocks[n-1].Thought && blocks[n-1].Kind == Prose {
 				blocks[n-1].Text += "\n" + text
 			} else {
 				blocks = append(blocks, Block{Kind: Prose, Text: text, Thought: true})
 			}
-
+		case isSummaryLine(lead) || isUsageLine(lead):
+			// A turn's summary and the usage footer that follows it.
 			flushProse()
-			blocks = append(blocks, Block{Kind: Prose, Text: trimmed, Meta: true, Elapsed: elapsedOf(trimmed)})
-
-		case strings.HasPrefix(trimmed, "::"), strings.HasPrefix(trimmed, "∷"), strings.HasPrefix(trimmed, "  └"), strings.HasPrefix(trimmed, "└"):
+			b := Block{Kind: Prose, Text: strings.TrimSpace(lead), Meta: true, Elapsed: elapsedOf(lead), Spent: spentOf(lead)}
+			blocks = append(blocks, b)
+		case isSpinner(lead):
+			// The agent's working line, "✻ Debugging… (thinking · ↓ 3
+			// tokens · 13s)": not part of the conversation.
+			flushProse()
+		case strings.HasPrefix(lead, "✻"), strings.HasPrefix(lead, "✽"), strings.HasPrefix(lead, "✳"), strings.HasPrefix(lead, "✶"), strings.HasPrefix(lead, "✢"), strings.HasPrefix(lead, "·"):
+			// Claude Code's thinking bullets.
+			flushProse()
+			text := strings.TrimSpace(strings.TrimLeft(lead, "✻✽✳✶✢· "))
+			if n := len(blocks); n > 0 && blocks[n-1].Thought && blocks[n-1].Kind == Prose {
+				blocks[n-1].Text += "\n" + text
+			} else {
+				blocks = append(blocks, Block{Kind: Prose, Text: text, Thought: true})
+			}
+		case hookReport && (strings.HasPrefix(lead, "⎿") || strings.HasPrefix(lead, "└")):
+			// A line under the hook report: a failed one marks the turn.
+			flushProse()
+			if strings.Contains(trimmed, "failed") || strings.Contains(trimmed, "error") {
+				blocks = append(blocks, Block{Kind: ToolOut, Lines: []string{strings.TrimSpace(lead)}, Failed: true, Meta: true})
+			}
+		case strings.HasPrefix(lead, "⎿") || strings.HasPrefix(lead, "└"):
+			flushProse()
+			text := strings.TrimSpace(strings.TrimLeft(lead, "⎿└ "))
+			text = strings.TrimSuffix(text, " (ctrl+o to toggle)")
+			b := Block{Kind: ToolOut, Lines: []string{text}, Copy: true}
+			if strings.Contains(text, "⚠") || strings.Contains(text, "No such file") || strings.HasPrefix(text, "Error:") {
+				b.Failed = true
+			}
+			if n := len(blocks); n > 0 && blocks[n-1].Kind == ToolOut {
+				blocks[n-1].Lines = append(blocks[n-1].Lines, text)
+				blocks[n-1].Failed = blocks[n-1].Failed || b.Failed
+			} else {
+				blocks = append(blocks, b)
+			}
+		case strings.HasPrefix(lead, "::"), strings.HasPrefix(lead, "∷"):
 			// ":: Ran 5 stop hooks" and its tree: a turn's hook report, which
 			// the terminal prints after the reply; a failed one is worth a mark.
 			flushProse()
 			hookReport = true
-		case isRule(trimmed):
+		case isModeLine(lead):
 			flushProse()
-		case isModeLine(trimmed):
-			flushProse()
-			blocks = append(blocks, Block{Kind: Prose, Text: trimmed, Meta: true})
+			blocks = append(blocks, Block{Kind: Prose, Text: strings.TrimSpace(lead), Meta: true})
 		case trimmed == "":
 			flushProse()
 			hookReport = false
@@ -159,11 +189,168 @@ func Parse(screen string) []Block {
 		}
 	}
 	if inFence && len(fence) > 0 {
-		blocks = append(blocks, Block{Kind: Code, Text: strings.Join(fence, "\n"), Copy: true})
+		blocks = append(blocks, Block{Kind: Code, Text: strings.Join(fence, "\n"), Copy: true, Lang: lang})
 	}
 	flushProse()
 	return blocks
 }
+
+// isUserMarker reports whether a line starts with a prompt marker: Claude
+// Code's and pi's "❯", codex's "›", or a "> " line.
+func isUserMarker(lead string) bool {
+	return strings.HasPrefix(lead, "❯") || strings.HasPrefix(lead, "›") ||
+		(strings.HasPrefix(lead, "> ") && !strings.HasPrefix(lead, ">>>"))
+}
+
+// userText is what a prompt line says after its marker.
+func userText(lead string) string {
+	for _, m := range []string{"❯", "›", ">"} {
+		if strings.HasPrefix(lead, m) {
+			return strings.TrimSpace(strings.TrimPrefix(lead, m))
+		}
+	}
+	return strings.TrimSpace(lead)
+}
+
+// isToolCall reports whether the text after an agent's bullet is a tool
+// call rather than the reply: "Bash(go test ./...)", "Read(file)" (Claude
+// Code) or "Bash Echo hello" (pi). A pi reply starts with a sentence, not
+// one of the tools' names.
+func isToolCall(text string) bool {
+	if parenToolRe.MatchString(text) {
+		return true
+	}
+	verb, rest, ok := strings.Cut(text, " ")
+	if !ok || rest == "" {
+		return false
+	}
+	_, isVerb := toolVerbs[strings.TrimRight(verb, "(\"")]
+	return isVerb
+}
+
+var parenToolRe = regexp.MustCompile(`^[A-Z][A-Za-z]+\(.*\)$`)
+
+var toolVerbs = map[string]bool{
+	"Bash": true, "Shell": true, "Exec": true, "Run": true, "Command": true,
+	"Read": true, "Write": true, "Edit": true, "MultiEdit": true, "Update": true,
+	"Delete": true, "Remove": true, "Grep": true, "Glob": true, "Search": true,
+	"Find": true, "List": true, "LS": true, "WebFetch": true, "WebSearch": true,
+	"Fetch": true, "Task": true, "TodoWrite": true, "TodoRead": true, "NotebookEdit": true,
+	"Patch": true, "ApplyPatch": true, "Think": true, "Agents": true,
+}
+
+// isSpinner matches a TUI agent's working line: a spinner glyph and a
+// word ending in an ellipsis, or codex's "• Working (1s)".
+var spinnerRe = regexp.MustCompile(`^[✻✽✳✶✢·✢✣✤✦✧★☆•]?\s*\S+…(?:\s*\(.*\))?$`)
+var workingRe = regexp.MustCompile(`^[•●⏺]?\s*\w+ing\b.*\(\s*\d+(?:\.\d+)?[smh]`)
+
+func isSpinner(lead string) bool {
+	if strings.HasPrefix(lead, "✻") || strings.HasPrefix(lead, "✽") ||
+		strings.HasPrefix(lead, "✳") || strings.HasPrefix(lead, "✶") ||
+		strings.HasPrefix(lead, "✢") || strings.HasPrefix(lead, "·") {
+		return true
+	}
+	if workingRe.MatchString(lead) {
+		return true
+	}
+	return spinnerRe.MatchString(lead) && strings.Contains(lead, "…")
+}
+
+// toolLabel tidies a tool call's line: a TUI agent pads it and prints its
+// duration at the right edge ("Bash Echo hello            <1s").
+func toolLabel(text string) string {
+	text = strings.Join(strings.Fields(text), " ")
+	return toolTimeRe.ReplaceAllString(text, "")
+}
+
+var toolTimeRe = regexp.MustCompile(`\s+<?\d+(?:\.\d+)?s$`)
+
+// isPromptBubble matches a prompt a TUI agent (Claude Code, Codex) draws
+// without a marker: a short line pushed far right, after a blank line.
+// The indent must be at least a third of the line's width and 12 columns,
+// so a wrapped paragraph's last line does not pass.
+func isPromptBubble(line string, prevBlank bool) bool {
+	t := strings.TrimRight(line, " \t")
+	if !prevBlank || t == "" {
+		return false
+	}
+	indent := len(t) - len(strings.TrimLeft(t, " "))
+	text := strings.TrimLeft(t, " ")
+	if indent < 12 || indent*3 < len(t) || len([]rune(text)) > 120 || strings.HasPrefix(text, "/") {
+		return false
+	}
+	return true
+}
+
+// isRule matches the line of box-drawing a TUI agent draws between turns
+// and panels.
+func isRule(line string) bool {
+	t := strings.TrimSpace(line)
+	if len(t) < 8 {
+		return false
+	}
+	for _, r := range t {
+		if r != '─' && r != '━' && r != '-' && r != '═' {
+			return false
+		}
+	}
+	return true
+}
+
+// modeLineRe matches the permission-mode footer, "»» bypass permissions on"
+// or pi's "⏵⏵ bypass permissions on".
+var modeLineRe = regexp.MustCompile(`^(»»|››|>>|⏵⏵|▶▶)\s`)
+
+func isModeLine(line string) bool { return modeLineRe.MatchString(strings.TrimSpace(line)) }
+
+// summaryRe matches the line that closes a turn: Claude Code's
+// "✳ Sautéed for 22s · done 3:37 PM" or pi's "✻ Turn took 14s (Total
+// time 14s · 1 turn)".
+var summaryRe = regexp.MustCompile(`^[✳✶✻∗*·]?\s*(Sautéed|Worked|Cooked|Baked|Simmer|Brewed) for \d+(s|m(\s?\d+s)?|h)|^[✳✶✻∗*·]?\s*Turn took \d+(s|m(\s?\d+s)?|h)`)
+
+func isSummaryLine(line string) bool { return summaryRe.MatchString(strings.TrimSpace(line)) }
+
+// elapsedOf reads the seconds a summary line reports.
+func elapsedOf(line string) int {
+	re := regexp.MustCompile(`(?:for|took)\s+(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?`)
+	m := re.FindStringSubmatch(line)
+	if m == nil {
+		return 0
+	}
+	h, mn, s := atoi(m[1]), atoi(m[2]), atoi(m[3])
+	return h*3600 + mn*60 + s
+}
+
+func atoi(s string) int {
+	n, _ := strconv.Atoi(s)
+	return n
+}
+
+// usageRe matches a usage footer: Claude Code's "4% context", pi's
+// "↑46k ↓4 $0.036 4% ..." and "clm 22.2k / 1.05m · r0 ...".
+var usageRe = regexp.MustCompile(`\b(\d{1,3})% context\b`)
+
+func isUsageLine(line string) bool {
+	t := strings.TrimSpace(line)
+	if usageRe.MatchString(t) {
+		return true
+	}
+	return strings.HasPrefix(t, "↑") || strings.HasPrefix(t, "clm ")
+}
+
+func spentOf(line string) int {
+	m := usageRe.FindStringSubmatch(line)
+	if m == nil {
+		return 0
+	}
+	return atoi(m[1])
+}
+
+// thoughtSummaryRe matches Claude Code's own fold row for a finished
+// turn's work, "Thought for 18s, read 1 file, ran 3 shell commands".
+var thoughtSummaryRe = regexp.MustCompile(`^Thought for \d+[smh][,\dsmh ]*(, (read|ran|edited|searched|list|listened) \d+ [a-z ]+)*`)
+
+func isThoughtSummary(text string) bool { return thoughtSummaryRe.MatchString(strings.TrimSpace(text)) }
 
 // stripANSI removes escape sequences the way nanoherdr's chat.zig does
 // well enough for a transcript: CSI, OSC and two-character escapes.
@@ -207,94 +394,6 @@ func stripANSI(s string) string {
 		}
 	}
 	return b.String()
-}
-
-// thoughtSummaryRe matches Claude Code's own fold row for a finished
-// turn's work, "Thought for 18s, read 1 file, ran 3 shell commands".
-var thoughtSummaryRe = regexp.MustCompile(`^Thought for \d+[smh][,\dsmh ]*(, (read|ran|edited|searched|list|listened) \d+ [a-z ]+)*`)
-
-func isThoughtSummary(text string) bool { return thoughtSummaryRe.MatchString(strings.TrimSpace(text)) }
-
-// toolCallRe matches a tool line, "Bash(go test ./...)", "Read(file)",
-// "Update(file)" or "WebSearch(query)", as against the prose a reply
-// starts with. A verb in CamelCase, then a parenthesised argument.
-var toolCallRe = regexp.MustCompile(`^[A-Z][A-Za-z]+\(.*\)$`)
-
-func isToolCall(text string) bool { return toolCallRe.MatchString(text) }
-
-// isPromptBubble matches a prompt a TUI agent (Claude Code, Codex) draws
-// without a marker: a short line pushed far right, after a blank line.
-// The indent must be at least a third of the line's width and 12 columns,
-// so a wrapped paragraph's last line does not pass.
-func isPromptBubble(line string, prevBlank bool) bool {
-	t := strings.TrimRight(line, " \t")
-	if !prevBlank || t == "" {
-		return false
-	}
-	indent := len(t) - len(strings.TrimLeft(t, " "))
-	text := strings.TrimLeft(t, " ")
-	if indent < 12 || indent*3 < len(t) || len([]rune(text)) > 120 || strings.HasPrefix(text, "/") {
-		return false
-	}
-	return true
-}
-
-// isRule matches the line of box-drawing a Claude Code screen draws
-// between turns.
-func isRule(line string) bool {
-	t := strings.TrimSpace(line)
-	if len(t) < 8 {
-		return false
-	}
-	for _, r := range t {
-		if r != '─' && r != '━' && r != '-' {
-			return false
-		}
-	}
-	return true
-}
-
-// modeLineRe matches the permission-mode footer, "»» bypass permissions on".
-var modeLineRe = regexp.MustCompile(`^(»»|››|>>|⏵⏵|▶▶)\s`)
-
-func isModeLine(line string) bool { return modeLineRe.MatchString(strings.TrimSpace(line)) }
-
-// isSummaryLine matches a turn's closing summary, "✳ Sautéed for 22s · done
-// 3:37 PM" or "Worked for 1m 3s", which the terminal prints between turns.
-func isSummaryLine(line string) bool {
-	return summaryRe.MatchString(line)
-}
-
-var summaryRe = regexp.MustCompile(`^[✳✶✻∗*·]?\s*(Sautéed|Worked|Cooked|Baked|Simmer|Brewed) for \d+(s|m(\s?\d+s)?|h)`)
-
-// elapsedOf reads the seconds a summary line reports.
-func elapsedOf(line string) int {
-	re := regexp.MustCompile(`for (?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:(\d+)s)?`)
-	m := re.FindStringSubmatch(line)
-	if m == nil {
-		return 0
-	}
-	h, mn, s := atoi(m[1]), atoi(m[2]), atoi(m[3])
-	return h*3600 + mn*60 + s
-}
-
-func atoi(s string) int {
-	n, _ := strconv.Atoi(s)
-	return n
-}
-
-// usageRe matches a usage footer, "DeepSeek V4.1 Flash 1214 · routing group ·
-// 4% context"; the percent is what the context holds.
-var usageRe = regexp.MustCompile(`\b(\d{1,3})% context\b`)
-
-func isUsageLine(line string) bool { return usageRe.MatchString(line) }
-
-func spentOf(line string) int {
-	m := usageRe.FindStringSubmatch(line)
-	if m == nil {
-		return 0
-	}
-	return atoi(m[1])
 }
 
 // Transcript is a terminal's screen as turns: each of the user's prompts

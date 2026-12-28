@@ -240,3 +240,88 @@ func TestUnwrapLoneBullets(t *testing.T) {
 		t.Fatalf("got:\n%q\nwant:\n%q", got, want)
 	}
 }
+
+// A real pi screen, as herdr-core's terminal.read returns it: every line is
+// indented one column, the prompt is "❯", the tool call and reply both use
+// "●", the tool's output starts with "└", the thinking line uses "∴", and
+// the turn closes with "✻ Turn took 7s". A package-updates notice sits
+// between rules and is not the conversation.
+func TestParseTranscriptPiScreen(t *testing.T) {
+	screen := strings.Join([]string{
+		" ❯ run the bash tool to echo hello, then answer ok",
+		"",
+		"",
+		" ● Bash Echo hello                                                                                                  <1s",
+		"   └ Done (1 lines) (ctrl+o to toggle)",
+		"",
+		"",
+		" ● ok",
+		"",
+		" ✻ Turn took 7s (Total time 7s · 1 turn)",
+		"",
+		"────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+		" Package Updates Available",
+		" Package updates are available. Run pi-bolt update --extensions",
+		" Packages:",
+		" - context-mode",
+		"────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────",
+		"",
+		" ❯",
+		" ↑46k ↓23 R46k CH99.9% $0.039 4.3%/1.0M (auto)                                                 (magpie) group/auto • high",
+		" clm 22.2k / 1.05m · r0 🔌 MCP: 2 servers enabled",
+	}, "\n")
+	tr := ParseTranscript(screen)
+	if len(tr.Turns) != 1 {
+		t.Fatalf("got %d turns: %+v", len(tr.Turns), tr.Turns)
+	}
+	tu := tr.Turns[0]
+	if tu.Prompt != "run the bash tool to echo hello, then answer ok" {
+		t.Fatalf("prompt %q", tu.Prompt)
+	}
+	if tu.Final != "ok" {
+		t.Fatalf("final %q", tu.Final)
+	}
+	if !tu.Done || tu.Elapsed != 7 {
+		t.Fatalf("turn not closed right: done=%v elapsed=%d", tu.Done, tu.Elapsed)
+	}
+	if len(tu.Steps) != 1 || tu.Steps[0].Kind != Tool || tu.Steps[0].Text != "Bash Echo hello" {
+		t.Fatalf("steps %+v", tu.Steps)
+	}
+	if len(tu.Steps[0].Output) != 1 || tu.Steps[0].Output[0] != "Done (1 lines)" {
+		t.Fatalf("tool output %+v", tu.Steps[0].Output)
+	}
+	for _, bad := range []string{"Package", "context-mode", "↑46k", "clm"} {
+		if strings.Contains(tu.Final, bad) || strings.Contains(tu.Prompt, bad) {
+			t.Fatalf("terminal chrome %q leaked into the turn", bad)
+		}
+	}
+}
+
+// pi's reasoning line is folded apart from the reply, not left in it.
+func TestParsePiThinkingLine(t *testing.T) {
+	tr := ParseTranscript(" ❯ hi\n ∴ Thinking: The user wants a greeting. No tools needed.\n ● Hi!\n ✻ Turn took 2s (Total time 2s · 1 turn)\n")
+	if len(tr.Turns) != 1 {
+		t.Fatalf("turns %+v", tr.Turns)
+	}
+	tu := tr.Turns[0]
+	if !strings.Contains(tu.Thought, "The user wants a greeting") {
+		t.Fatalf("thought %q", tu.Thought)
+	}
+	if tu.Final != "Hi!" {
+		t.Fatalf("final %q", tu.Final)
+	}
+	if len(tu.Steps) != 0 {
+		t.Fatalf("thinking leaked into steps: %+v", tu.Steps)
+	}
+}
+
+// codex marks its prompts with "›" and its working line with a bullet.
+func TestParseCodexPromptMarker(t *testing.T) {
+	tr := ParseTranscript("› say hi\n\n• Working (1s)\n\nHello there.\n")
+	if len(tr.Turns) != 1 || tr.Turns[0].Prompt != "say hi" {
+		t.Fatalf("turns %+v", tr.Turns)
+	}
+	if tr.Turns[0].Final != "Hello there." {
+		t.Fatalf("final %q", tr.Turns[0].Final)
+	}
+}

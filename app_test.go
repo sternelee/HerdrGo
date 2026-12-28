@@ -300,3 +300,52 @@ func firstLiveTerminal(t *testing.T) string {
 		return ""
 	}
 }
+
+// A pi terminal's screen renders as a conversation in Chat mode: the
+// prompt, the fold row over its tool step and the reply, with the
+// package-updates notice and usage footer left out.
+func TestPiScreenInChat(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	f, link := startFakePhoneCore(t)
+	t.Setenv("HERDR_LINK", link)
+	f.setReadText(strings.Join([]string{
+		" ❯ run the bash tool to echo hello, then answer ok",
+		"",
+		" ● Bash Echo hello                                                                 <1s",
+		"   └ Done (1 lines) (ctrl+o to toggle)",
+		"",
+		" ● ok",
+		"",
+		" ✻ Turn took 7s (Total time 7s · 1 turn)",
+		"",
+		"────────────────────────────────────────────────────────────────",
+		" Package Updates Available",
+		" Package updates are available. Run pi-bolt update --extensions",
+		"────────────────────────────────────────────────────────────────",
+		"",
+		" ❯",
+		" ↑46k ↓23 $0.039 4.3%/1.0M (auto)            (magpie) group/auto • high",
+	}, "\n"))
+	app := nsgotest.Start(t, Root)
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agent-d1") })
+	app.Press("id:agent-d1")
+	app.WaitUntil(8*time.Second, func() bool { return app.Exists("id:grid") })
+	app.Press("id:pane-chat")
+	app.WaitUntil(8*time.Second, func() bool { return app.Exists("id:prompt") })
+	app.Settle()
+	texts := strings.Join(app.Texts(), " ")
+	for _, want := range []string{"run the bash tool to echo hello", "ok", "Worked for 7s"} {
+		if !strings.Contains(texts, want) {
+			t.Fatalf("pi chat is missing %q: %s", want, texts)
+		}
+	}
+	if strings.Contains(texts, "Package Updates") || strings.Contains(texts, "↑46k") {
+		t.Fatalf("the terminal's chrome leaked into the chat: %s", texts)
+	}
+	if app.Exists("text:No messages yet.") {
+		t.Fatal("pi chat still shows its empty state")
+	}
+}
