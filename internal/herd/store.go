@@ -97,6 +97,8 @@ type Store struct {
 	mu       sync.Mutex
 	demo     bool
 	lastRead string
+	// screens is the last text read per address, the chat view's source.
+	screens map[string]string
 
 	// seen remembers the status key of each agent the user has looked at.
 	seen map[string]string
@@ -1023,6 +1025,7 @@ func (s *Store) startPolling(address string) {
 		return
 	}
 	if demo || c == nil {
+		s.setScreen(address, demoScreen(address))
 		s.Blocks.Set(demoTranscripts[address])
 		s.Age.Update(func(n int) int { return n + 1 })
 		return
@@ -1044,6 +1047,7 @@ func (s *Store) startPolling(address string) {
 				still = 0
 				delay = 200 * time.Millisecond
 				blocks := Parse(text)
+				s.setScreen(address, text)
 				s.post(func() {
 					s.Blocks.Set(blocks)
 					s.Age.Update(func(n int) int { return n + 1 })
@@ -1282,6 +1286,8 @@ func (s *Store) Send(text string) {
 	s.mu.Unlock()
 	if demo || c == nil {
 		// The demo appends the user's line so the view feels alive.
+		address := s.Selected.Get()
+		s.setScreen(address, s.ScreenOf(address)+"\n\n❯ "+text)
 		blocks := append(append([]Block{}, s.Blocks.Get()...), Block{Kind: User, Text: text})
 		s.Blocks.Set(blocks)
 		s.Age.Update(func(n int) int { return n + 1 })
@@ -1822,4 +1828,64 @@ func (s *Store) rmRetry(c *hc.Client, address string, attempt int) {
 			s.rmAttempt(c, address, attempt)
 		})
 	})
+}
+
+// setScreen remembers the last text read for address.
+func (s *Store) setScreen(address, text string) {
+	s.mu.Lock()
+	if s.screens == nil {
+		s.screens = map[string]string{}
+	}
+	s.screens[address] = text
+	s.mu.Unlock()
+}
+
+// ScreenOf is the last text read from address's terminal, "" when none.
+func (s *Store) ScreenOf(address string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.screens[address]
+}
+
+// Terminal is address's terminal, zero when the core has not listed it.
+func (s *Store) Terminal(address string) Terminal {
+	for _, t := range s.Terminals.Get() {
+		if t.Address == address {
+			return t
+		}
+	}
+	return Terminal{}
+}
+
+// SendTo types text into address's terminal as a line, as Send does for
+// the selected one.
+func (s *Store) SendTo(address, text string) {
+	if text == "" || address == "" {
+		return
+	}
+	s.mu.Lock()
+	c, demo := s.client, s.demo
+	s.mu.Unlock()
+	if demo || c == nil {
+		s.setScreen(address, s.ScreenOf(address)+"\n\n❯ "+text)
+		blocks := append(append([]Block{}, s.Blocks.Get()...), Block{Kind: User, Text: text})
+		s.Blocks.Set(blocks)
+		s.Age.Update(func(n int) int { return n + 1 })
+		return
+	}
+	c.Call("terminal.send", map[string]any{"terminal": address, "text": text + "\n"})
+}
+
+// Interrupt sends the agent at address an Escape, which ends its current
+// turn without ending the agent as Stop does.
+func (s *Store) Interrupt(address string) {
+	s.GridInput(address, "escape")
+}
+
+// ShowTerminal turns a pane showing address back to its terminal from the
+// chat transcript.
+func (s *Store) ShowTerminal(address string) {
+	if i, p := s.Layout.FindAddress(address); i >= 0 && p != nil && p.Chat {
+		s.TogglePaneChat(p.ID)
+	}
 }

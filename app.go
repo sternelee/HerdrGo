@@ -1620,86 +1620,22 @@ func watchRoot(cx *core.Scope, store *herd.Store, draft *core.Signal[string], lo
 			Style:       core.Style{FontSize: 13, FontWeight: core.FontWeightSemibold, Color: c.Text()},
 			TestID:      "open-name",
 		},
-		core.Scroll{Style: core.Style{FlexGrow: 1}, Children: []core.Node{
-			core.View{Style: core.Style{Gap: 4}, Children: transcriptRows(cx, store, look)},
-		}},
-		composer(cx, store, draft, look),
+		chatConversation(cx, store, store.Selected.Get()),
+		chatComposer(cx, store, store.Selected.Get(), draft, chatState(cx, store.Selected.Get())),
 	}}
 }
 
-// transcriptRows builds the transcript's rows as plain children, for the
-// small screens where a recycled list is overkill.
-func transcriptRows(cx *core.Scope, store *herd.Store, look appLook) []core.Node {
-	blocks := store.Blocks.Get()
-	family, scale := look.chatFamily(), look.chatMul()
-	nodes := make([]core.Node, 0, len(blocks))
-	for i, b := range blocks {
-		nodes = append(nodes, blockRow(cx, b, i, family, scale))
-	}
-	return nodes
-}
-
-// transcript is the open agent's screen as a conversation.
-func transcript(cx *core.Scope, store *herd.Store, look appLook) core.Node {
-	return core.Dynamic(func(cx *core.Scope) core.Node {
-		store.Age.Get()
-		family, scale := look.chatFamily(), look.chatMul()
-		blocks := store.Blocks.Get()
-		rows := make([]core.Node, 0, len(blocks))
-		for i, b := range blocks {
-			rows = append(rows, blockRow(cx, b, i, family, scale))
-		}
-		if len(rows) == 0 {
-			rows = append(rows, core.Text{
-				Content: "No messages yet.",
-				Style:   core.Style{FontFamily: family, FontSize: core.Points(13 * scale), Color: ui.ColorsOf(cx).Muted()},
-			})
-		}
-		return core.Scroll{
-			Style:  core.Style{FlexGrow: 1},
-			TestID: "transcript",
-			Children: []core.Node{
-				core.View{Style: core.Style{Gap: 8, FlexGrow: 1}, Children: rows},
-			},
-		}
-	})
-}
-
-// blockRow draws one block: the user's line right-aligned, prose plain,
-// tool calls with their output in an inset, code in a dark card. The chat
-// font and size apply to every row.
-func blockRow(cx *core.Scope, b herd.Block, i int, family string, scale float32) core.Node {
-	if scale <= 0 {
-		scale = 1
-	}
+// chatPane is a pane's chat view: the transcript and the composer for
+// the agent in address.
+func chatPane(cx *core.Scope, store *herd.Store, address string, draft *core.Signal[string], look appLook) core.Node {
+	lookOf = func(*core.Scope) appLook { return look }
+	state := chatState(cx, address)
 	c := ui.ColorsOf(cx)
-	switch b.Kind {
-	case herd.User:
-		return core.View{Style: core.Style{AlignSelf: core.AlignEnd, Background: c.AccentFill(),
-			CornerRadius: 12, Padding: core.Symmetric(8, 12), MaxWidth: core.Pct(80)}, Children: []core.Node{
-			core.Text{Content: b.Text, Style: core.Style{Color: c.OnAccent(), FontFamily: family, FontSize: core.Points(14 * scale)}, TestID: fmt.Sprintf("msg-%d", i)},
-		}}
-	case herd.Tool:
-		var children []core.Node
-		children = append(children, core.Text{Content: b.Text, Style: core.Style{FontFamily: family, FontSize: core.Points(13 * scale), Color: c.Text()}})
-		for _, line := range b.Lines {
-			children = append(children, core.Text{Content: line, Style: core.Style{FontFamily: family, FontSize: core.Points(12 * scale), Color: c.Muted()}})
-		}
-		return core.View{Style: core.Style{Background: c.Inset(), CornerRadius: 8,
-			Padding: core.All(10), Gap: 4, MaxWidth: core.Pct(90)}, Children: children}
-	case herd.Code:
-		return core.View{Style: core.Style{Background: c.Code(), CornerRadius: 8,
-			Padding: core.All(10), MaxWidth: core.Pct(90)}, Children: []core.Node{
-			core.Text{Content: b.Text, Style: core.Style{FontFamily: family, FontSize: core.Points(12 * scale), Color: c.Text()}},
-		}}
-	default: // Prose and ToolOut
-		text := b.Text
-		if text == "" {
-			text = joinLines(b.Lines)
-		}
-		return core.Text{Content: text, Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1),
-			Color: c.Text(), FontFamily: family, FontSize: core.Points(14 * scale)}, TestID: fmt.Sprintf("msg-%d", i)}
-	}
+	return core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0), Background: c.Surface(), Overflow: core.Visible}, Children: []core.Node{
+		chatConversation(cx, store, address),
+		core.View{Style: core.Style{FlexShrink: core.NoShrink, Padding: core.Symmetric(6, 10), PaddingEnv: core.EnvEdges{Bottom: core.EnvKeyboard}},
+			Children: []core.Node{chatComposer(cx, store, address, draft, state)}},
+	}}
 }
 
 // narrowPlaceholder is the composer's hint: shorter on a phone, where the
@@ -1709,52 +1645,6 @@ func narrowPlaceholder(cx *core.Scope) string {
 		return "Message the agent, or /"
 	}
 	return "Message the agent, or / for commands"
-}
-
-func joinLines(lines []string) string {
-	out := ""
-	for i, l := range lines {
-		if i > 0 {
-			out += "\n"
-		}
-		out += l
-	}
-	return out
-}
-
-// composer sends the draft to the open agent; a leading / is a command.
-func composer(cx *core.Scope, store *herd.Store, draft *core.Signal[string], look appLook) core.Node {
-	send := func() {
-		text := draft.Get()
-		draft.Set("")
-		store.Send(text)
-	}
-	return hStack(core.Style{Gap: 8, AlignItems: core.AlignEnd,
-		PaddingEnv: core.EnvEdges{Bottom: core.EnvKeyboard}}, []core.Node{
-		ui.Input{
-			Value:       draft.Get,
-			OnChange:    draft.Set,
-			OnSubmit:    func(string) { send() },
-			Placeholder: narrowPlaceholder(cx),
-			TestID:      "composer",
-			Style:       core.Style{FlexGrow: 1, FontFamily: look.chatFamily(), FontSize: core.Points(13 * look.chatMul())},
-		},
-		ui.Button{
-			Text:     "Send",
-			Icon:     lucide.Send,
-			OnPress:  send,
-			TestID:   "send",
-			Disabled: func() bool { return store.Selected.Get() == "" },
-		},
-		ui.Button{
-			Text:     "Stop",
-			Icon:     lucide.Square,
-			Variant:  ui.ButtonDanger,
-			OnPress:  func() { store.Stop(store.Selected.Get()) },
-			TestID:   "stop",
-			Disabled: func() bool { return store.Selected.Get() == "" },
-		},
-	})
 }
 
 // The window takes its screen's work area in Root (winframe.FillWorkArea);

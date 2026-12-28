@@ -52,9 +52,17 @@ machines, agents and conversations — to the phone in your pocket.
   Esc clears the selection. Programs
   are named and glyphed from their process (`Claude Code`, `Codex`,
   `Shell`, `lazygit`, `SSH`…). A dropped attach reconnects by itself.
-- **Conversation** — or the same screen as a transcript: your `❯` lines,
-  its prose, fenced code as cards, `⏺` tool calls, `⎿` output. One
-  composer with `/` commands. The header toggles between the two.
+- **Conversation** — or the same screen as a transcript, in `ui/chat`'s
+  conversation: each prompt is a turn with your bubble, the agent's
+  thinking folded apart, its tools as icons with expandable output
+  folded behind a `Worked for 22s` row, and its reply rendered as
+  Markdown (headings, lists, inline code, copyable code blocks, links)
+  in a centred reading column. A hard-wrapped terminal reply is rejoined
+  into paragraphs first. The composer offers `/` commands with Tab to
+  accept (Esc, clear, compact, cost, model, init, review, status,
+  terminal, stop…): the agent's own commands go to the agent as typed,
+  and HerdrGo's (`/terminal`, `/stop`) run locally. The header toggles
+  between the two.
 - **Terminal details** — addresses in the text (`t7`, `vps/t7`) are
   clickable and peek that terminal; `Cmd+A` / `Ctrl+Shift+A` selects the
   screen and scrollback; OSC 7 (working directory) and OSC 7577 (program

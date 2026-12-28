@@ -1,6 +1,7 @@
 package herd
 
 import (
+	"strings"
 	"testing"
 
 	"sternelee/herdr-go/internal/hc"
@@ -63,5 +64,179 @@ func TestTerminalLabels(t *testing.T) {
 	term.Labels = []hc.Label{{Key: "branch", Value: "main"}}
 	if term.Note() != "main" {
 		t.Fatalf("note %q", term.Note())
+	}
+}
+
+// A Claude Code screen as turns: the prompt, a thought, tools with their
+// output, the reply, and the summary and usage lines that close the turn.
+func TestParseTranscriptClaudeCodeScreen(t *testing.T) {
+	screen := strings.Join([]string{
+		" Claude Code v2.1.348",
+		" DeepSeek V4.1 Flash 1214 · routing group · API Usage Billing",
+		" ~/www/github/HerdrGo",
+		"",
+		"",
+		"                                                  hi, what is it?",
+		"",
+		"Thought for 18s, read 1 file, ran 3 shell commands",
+		"",
+		"This is **Herdrgo** – a Go reimplementation of the Herdr desktop client, built on the NSGo",
+		"framework so one codebase runs on macOS, Windows, Linux, iOS, Android and the web.",
+		"",
+		"In short, it's a terminal multiplexer + agent dashboard:",
+		"",
+		"- Herd view – machines and workspaces with each agent's status",
+		"- Conversation view – the same session rendered as a readable transcript",
+		"",
+		"Did you mean something more specific – the current working tree?",
+		"",
+		":: Ran 5 stop hooks",
+		"  └ Stop hook failed",
+		"    /bin/sh: /Users/x/.claude/skills/gstack/hooks/timeline-stop-hook: No such file or directory",
+		"",
+		"✳ Sautéed for 22s · done 3:37 PM",
+		"",
+		"────────────────────────────────────────────────────────",
+		"",
+		" DeepSeek V4.1 Flash 1214 · routing group · 4% context",
+		"»» bypass permissions on",
+	}, "\n")
+	tr := ParseTranscript(screen)
+	if len(tr.Turns) != 1 {
+		t.Fatalf("got %d turns: %+v", len(tr.Turns), tr.Turns)
+	}
+	tu := tr.Turns[0]
+	if tu.Prompt != "hi, what is it?" {
+		t.Fatalf("prompt %q", tu.Prompt)
+	}
+	if tu.Done != true || tu.Elapsed != 22 {
+		t.Fatalf("turn not closed: done=%v elapsed=%d", tu.Done, tu.Elapsed)
+	}
+	if tu.Spent != 4 {
+		t.Fatalf("spent %d", tu.Spent)
+	}
+	if !strings.Contains(tu.Final, "**Herdrgo**") || !strings.Contains(tu.Final, "- Herd view") {
+		t.Fatalf("reply lost its markdown: %q", tu.Final)
+	}
+	if tr.Running() {
+		t.Fatal("a closed transcript reports running")
+	}
+}
+
+func TestParseTranscriptRunningTurnWithTools(t *testing.T) {
+	screen := "❯ run the tests\nI will run them now.\n⏺ Bash(go test ./...)\n⎿  ok  herd  1s\n⎿  ⚠ FAIL: TestX\n⏺ Read(app.go)\n⎿  Read 50 lines\nStill fixing it.\n"
+	tr := ParseTranscript(screen)
+	if len(tr.Turns) != 1 {
+		t.Fatalf("got %d turns", len(tr.Turns))
+	}
+	tu := tr.Turns[0]
+	if !tr.Running() {
+		t.Fatal("a turn with no summary line is running")
+	}
+	if tu.Final != "Still fixing it." {
+		t.Fatalf("final %q", tu.Final)
+	}
+	if len(tu.Steps) != 3 || tu.Steps[0].Kind != Prose || tu.Steps[1].Kind != Tool || tu.Steps[2].Kind != Tool {
+		t.Fatalf("steps %+v", tu.Steps)
+	}
+	if tu.Steps[1].Text != "Bash(go test ./...)" || len(tu.Steps[1].Output) != 2 || !tu.Steps[1].Failed || !tu.Failed {
+		t.Fatalf("bash step %+v", tu.Steps[1])
+	}
+	if tu.Steps[2].Failed {
+		t.Fatal("a read that worked is not failed")
+	}
+}
+
+func TestParseTranscriptCodeFenceLanguage(t *testing.T) {
+	blocks := Parse("```go\nfunc main() {}\n```\n")
+	if len(blocks) != 1 || blocks[0].Lang != "go" {
+		t.Fatalf("blocks %+v", blocks)
+	}
+}
+
+func TestElapsedOf(t *testing.T) {
+	for line, want := range map[string]int{"✳ Sautéed for 22s · done 3:37 PM": 22, "Worked for 1m 3s": 63, "✳ Worked for 2h 5m": 7500, "Thought for 18s, read 1 file": 18} {
+		if got := elapsedOf(line); got != want {
+			t.Errorf("%q: got %d want %d", line, got, want)
+		}
+	}
+	if isSummaryLine("Thought for 18s, read 1 file, ran 3 shell commands") {
+		t.Error("a thought summary closes no turn")
+	}
+	if !isThoughtSummary("Thought for 18s, read 1 file, ran 3 shell commands") {
+		t.Error("thought summary not recognised")
+	}
+}
+
+// A real Claude Code screen, as herdr-core's terminal.read returns it: the
+// reply is marked ⏺ and hard-wrapped at the terminal's width, the list
+// items and bold are already rendered, and the summary uses ✻. The reply
+// reflows as paragraphs and a list.
+func TestParseTranscriptRealClaudeCode(t *testing.T) {
+	screen := strings.Join([]string{
+		" ▐▛███▛█   Claude Code v2.1.348",
+		"▝▜██████▀  DeepSeek V4.1 Flash 1214 · routing group · API Usage Billing",
+		"",
+		"❯ hi, what is it?",
+		"",
+		"  Thought for 18s, read 1 file, ran 3 shell commands",
+		"",
+		"⏺ This is HerdrGo — a Go reimplementation of the Herdr desktop client (a multi-agent terminal workspace), built on the NSGo framework so one codebase",
+		"  watchOS, tvOS, HarmonyOS, and the web.",
+		"",
+		"  In short, it's a terminal multiplexer + agent dashboard:",
+		"",
+		"  - Herd view — machines and workspaces with each agent's status (blocked/working/done)",
+		"  - Terminal — a full xterm-style emulator with tabs, split panes, themes, mouse reporting, scrollback, live attach to herdr-core",
+		"    follow mode, and key bar",
+		"",
+		"  Did you mean something more specific — the current working tree, a particular commit, or a file? The working tree is currently clean (the app.go/set",
+		"  are no longer pending).",
+		"",
+		"∷ Ran 5 stop hooks",
+		"  ⎿  Stop hook failed",
+		"    /bin/sh: /Users/x/.claude/skills/gstack/hooks/timeline-stop-hook: No such file or directory",
+		"",
+		"✻ Sautéed for 22s · done 3:37 PM",
+		"",
+		"❯",
+		"  DeepSeek V4.1 Flash 1214 · routing group · 4% context",
+		"  ⏵⏵ bypass permissions on",
+	}, "\n")
+	tr := ParseTranscript(screen)
+	if len(tr.Turns) != 1 {
+		t.Fatalf("got %d turns: %+v", len(tr.Turns), tr.Turns)
+	}
+	tu := tr.Turns[0]
+	if tu.Prompt != "hi, what is it?" || !tu.Done || tu.Elapsed != 22 || tu.Spent != 4 {
+		t.Fatalf("turn %+v", tu)
+	}
+	if tu.Failed != true {
+		t.Fatal("the failed hook did not mark the turn")
+	}
+	if len(tu.Steps) != 0 {
+		t.Fatalf("a reply with no tools has steps: %+v", tu.Steps)
+	}
+	want := "This is HerdrGo — a Go reimplementation of the Herdr desktop client (a multi-agent terminal workspace), built on the NSGo framework so one codebase watchOS, tvOS, HarmonyOS, and the web.\n\nIn short, it's a terminal multiplexer + agent dashboard:\n\n- Herd view — machines and workspaces with each agent's status (blocked/working/done)\n- Terminal — a full xterm-style emulator with tabs, split panes, themes, mouse reporting, scrollback, live attach to herdr-core follow mode, and key bar\n\nDid you mean something more specific — the current working tree, a particular commit, or a file? The working tree is currently clean (the app.go/set are no longer pending)."
+	if tu.Final != want {
+		t.Fatalf("final:\n%q\nwant:\n%q", tu.Final, want)
+	}
+}
+
+func TestUnwrapMarkdownKeepsFencesAndTables(t *testing.T) {
+	md := "Intro text that\nwraps twice.\n\n```go\nif x {\n\ty()\n}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n## Heading\nAfter heading text\ncontinues here."
+	want := "Intro text that wraps twice.\n\n```go\nif x {\n\ty()\n}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n## Heading\nAfter heading text continues here."
+	if got := unwrapMarkdown(md); got != want {
+		t.Fatalf("got:\n%q\nwant:\n%q", got, want)
+	}
+}
+
+// A TUI agent draws a list's bullets on their own lines; the view gets
+// the items back as a Markdown list.
+func TestUnwrapLoneBullets(t *testing.T) {
+	md := "Intro:\n\n•\nHerd view — machines\n•\nTerminal — emulator with a long\nwrapped text\n\nAfter."
+	want := "Intro:\n\n- Herd view — machines\n- Terminal — emulator with a long wrapped text\n\nAfter."
+	if got := unwrapMarkdown(md); got != want {
+		t.Fatalf("got:\n%q\nwant:\n%q", got, want)
 	}
 }

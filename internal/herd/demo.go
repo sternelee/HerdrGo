@@ -68,3 +68,15 @@ var demoTranscripts = map[string][]Block{
 func ms(d time.Duration) uint64 { return uint64(d / time.Millisecond) }
 
 func intp(n int) *int { return &n }
+
+// demoScreen is a demo agent's terminal text, which its chat transcript
+// is parsed from like a live one's.
+func demoScreen(address string) string {
+	return demoScreens[address]
+}
+
+var demoScreens = map[string]string{
+	"t1": "❯ run the tests and fix what fails\n\nI will run the test suite, read the failures and fix them one by one.\n\n⏺ Bash(go test ./...)\n⎿  ok  sternelee/herdr-go  0.825s\n\nThe suite passes. Want me to add a test for the **events** stream?\n\n✳ Sautéed for 22s · done 3:37 PM",
+	"t2": "❯ rewrite the shell in go\n\n⏺ Write(internal/hc/client.go)\n⎿  Created internal/hc/client.go with the calls and events connections.\n\nHalfway through the connections; the frame codec comes next.",
+	"t3": "❯ tidy the relay module\n\n⏺ Read(internal/relay/pair.go)\n\nDone. The resume list now survives a desktop restart within the grace window.\n\n✳ Sautéed for 1m 3s · done 3:40 PM",
+}

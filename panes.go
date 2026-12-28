@@ -259,10 +259,10 @@ func renderPane(cx *core.Scope, store *herd.Store, theme *core.Signal[string], d
 
 	var body core.Node
 	if p.Chat {
-		body = core.View{Style: core.Style{FlexGrow: 1, Padding: core.All(10), Gap: 8, Background: c.Surface()}, Children: []core.Node{
-			transcript(cx, store, look),
-			composer(cx, store, draft, look),
-		}}
+		// The composer's suggestion list opens upward over the transcript;
+		// clipping the card would cut it off at the bottom.
+		card.Overflow = core.Visible
+		body = chatPane(cx, store, p.Address, draft, look)
 	} else {
 		body = TerminalGrid{Store: store, Address: p.Address, Theme: theme.Get, FamilyFunc: look.termFamily,
 			Scale: look.termMul}.Render(cx)

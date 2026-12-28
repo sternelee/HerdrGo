@@ -52,7 +52,7 @@ func TestDemoHerd(t *testing.T) {
 	// t1 in chat mode).
 	app.Press("id:agent-t1")
 	app.Settle()
-	if !app.Exists("id:msg-0") {
+	if !app.Exists("id:prompt") {
 		t.Fatal("the transcript is empty in the demo")
 	}
 	if !app.Exists("id:composer") {
@@ -79,10 +79,74 @@ func TestSelectAndSend(t *testing.T) {
 	// The pane's chat button swaps the grid for the transcript; the
 	// composer sends to the open agent and the demo echoes the line.
 	app.Press("id:pane-chat")
-	app.Type("id:composer", "hello there")
-	app.Press("id:send")
+	app.Type("id:composer-input", "hello there")
+	app.Press("text:Send")
 	if !app.Exists("text:hello there") {
 		t.Fatal("the sent line is not in the transcript")
+	}
+}
+
+// The composer offers slash commands after "/" at the start of the draft,
+// and accepting one inserts it; a command HerdrGo runs itself (the
+// terminal) does not reach the agent.
+func TestComposerSlashCommands(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	app := startDemo(t)
+	app.Press("id:agent-t1")
+	app.Settle()
+	app.Type("id:composer-input", "/")
+	app.WaitUntil(3*time.Second, func() bool { return app.Exists("id:composer-suggestions") })
+	if !app.Exists("text:/clear") {
+		t.Fatal("the command list is missing /clear")
+	}
+	app.Type("id:composer-input", "ter")
+	app.Settle()
+	if app.Exists("text:/clear") {
+		t.Fatal("the list did not narrow to /terminal")
+	}
+	app.Key("tab")
+	app.Settle()
+	if got := app.Find("id:composer-input").Text; got != "/terminal " {
+		t.Fatalf("after accept the draft reads %q", got)
+	}
+	// /terminal is HerdrGo's own: sending it shows the grid and sends
+	// nothing to the agent, so the transcript gains no prompt.
+	app.Press("text:Send")
+	app.Settle()
+	if !app.Exists("id:grid") {
+		t.Fatal("/terminal did not show the terminal")
+	}
+	if app.Exists("text:/terminal") {
+		t.Fatal("a local command reached the transcript")
+	}
+}
+
+// A reply renders as Markdown: bold, inline code, a list and a fenced
+// block with a copy action.
+func TestChatRendersMarkdown(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	app := startDemo(t)
+	app.Press("id:agent-t1")
+	app.Settle()
+	texts := strings.Join(app.Texts(), " ")
+	for _, want := range []string{"The suite passes", "Worked for 22s"} {
+		if !strings.Contains(texts, want) {
+			t.Fatalf("transcript lacks %q: %s", want, texts)
+		}
+	}
+	// The intermediate prose folded behind the summary row; opening it
+	// shows the step.
+	if app.Exists("text:I will run the test suite") {
+		t.Fatal("the intermediate prose did not fold")
+	}
+	app.Press("text:Worked for 22s")
+	app.Settle()
+	if !app.Exists("text:I will run the test suite") {
+		t.Fatalf("the folded step did not open: %s", strings.Join(app.Texts(), " "))
 	}
 }
 
