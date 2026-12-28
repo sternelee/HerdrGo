@@ -3,6 +3,10 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/nsgotest"
 )
 
 // The sidebar footer's gear opens Settings, and the header entry still does.
@@ -93,5 +97,43 @@ func TestSidebarAgentsOnlyMode(t *testing.T) {
 	app.Settle()
 	if !app.Exists("id:agent-t4") {
 		t.Fatal("Sessions mode did not bring the shell back")
+	}
+}
+
+// The desktop settings dialog is wide enough for its rows: 720 wide (not
+// the dialog's own 440), and never more than 90% of a narrower window.
+func TestSettingsDialogWidth(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	for _, tc := range []struct {
+		w        core.Points
+		min, max core.Points
+	}{
+		{1440, 700, 740},
+		{1000, 700, 740},
+		{800, 700, 800}, // the dialog's inset caps it just under the window
+	} {
+		app := nsgotest.Start(t, Root, nsgotest.Size(tc.w, 900),
+			nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+		app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:settings-button") })
+		app.Press("id:settings-button")
+		app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:settings-dialog") })
+		app.Settle()
+		v := app.FindMounted("id:settings-dialog")
+		got := core.Points(v.Frame.Size.Width)
+		if got < tc.min || got > tc.max {
+			t.Fatalf("width %v: dialog is %v wide, want %v..%v", tc.w, got, tc.min, tc.max)
+		}
+	}
+	// A compact window (under 960) shows Settings as a full screen instead.
+	app := nsgotest.Start(t, Root, nsgotest.Size(640, 900),
+		nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:settings-button") })
+	app.Press("id:settings-button")
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:settings-done") })
+	app.Settle()
+	if w := app.FindMounted("id:settings-done"); w == nil {
+		t.Fatal("compact settings page is missing its Done button")
 	}
 }

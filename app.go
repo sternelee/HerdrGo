@@ -1539,9 +1539,19 @@ func settingsSheet(cx *core.Scope, store *herd.Store, theme *core.Signal[string]
 		return ui.Dialog{
 			Open:         open.Get,
 			OnOpenChange: func(on bool, _ base.Reason) { open.Set(on) },
-			Title:        "Settings",
-			Label:        "Settings",
-			TestID:       "settings-dialog",
+			// The dialog's own width is 440, which cramps the settings'
+			// two-column rows; a settings window is 720 wide and never
+			// more than 90% of the window.
+			StyleFunc: func() core.Style {
+				w := cx.Env().Window().Width
+				if w <= 0 {
+					w = 1000
+				}
+				return core.Style{Width: core.Pt(core.Points(min(720, w*0.9)))}
+			},
+			Title:  "Settings",
+			Label:  "Settings",
+			TestID: "settings-dialog",
 			Children: []core.Node{
 				core.Scroll{
 					TestID: "settings-scroll",
