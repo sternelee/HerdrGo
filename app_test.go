@@ -88,13 +88,18 @@ func TestSelectAndSend(t *testing.T) {
 
 // The main window opens maximized, filling the screen instead of the
 // 480x640 default.
-func TestMainRunsMaximized(t *testing.T) {
+func TestMainFillsWorkArea(t *testing.T) {
 	src, err := os.ReadFile("app.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(src), "nsgo.Run(Root, nsgo.WindowMaximized())") {
-		t.Fatal("main does not run the app with nsgo.WindowMaximized()")
+	// WindowMaximized zooms a macOS window only to its standard state, so
+	// main must not rely on it; the work-area frame is set in Root.
+	if strings.Contains(string(src), "nsgo.WindowMaximized()") {
+		t.Fatal("main still starts with nsgo.WindowMaximized(), which leaves the window short")
+	}
+	if !strings.Contains(string(src), "winframe.FillWorkArea(cx)") {
+		t.Fatal("Root does not fill the desktop window with winframe.FillWorkArea")
 	}
 }
 

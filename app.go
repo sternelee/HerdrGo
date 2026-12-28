@@ -18,6 +18,7 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
+	"sternelee/herdr-go/internal/winframe"
 )
 
 // lastRootStore is the store the last Root made: UI tests read the
@@ -106,6 +107,7 @@ func Root(cx *core.Scope) core.Node {
 	paneWidths = map[string]*core.Signal[float32]{}
 	registerFonts(cx)
 	setConfigRoot(cx)
+	winframe.FillWorkArea(cx)
 	saved := loadSettings()
 	keyOverrides = loadKeyOverrides()
 	// A phone link pasted into the desktop Relay field is adopted as this
@@ -1755,4 +1757,6 @@ func composer(cx *core.Scope, store *herd.Store, draft *core.Signal[string], loo
 	})
 }
 
-func main() { nsgo.Run(Root, nsgo.WindowMaximized()) }
+// The window takes its screen's work area in Root (winframe.FillWorkArea);
+// a zoomed start (WindowMaximized) would race it back to the standard state.
+func main() { nsgo.Run(Root, nsgo.WindowSize(1200, 800)) }
