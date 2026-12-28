@@ -17,7 +17,7 @@ import (
 
 // palette is the command dialog. open is the signal the shortcuts and the
 // header button set.
-func palette(cx *core.Scope, store *herd.Store, theme *core.Signal[string], open *core.Signal[bool], settingsOpen, sidebarOpen *core.Signal[bool], scale *core.Signal[float32], addMachineOpen *core.Signal[bool]) core.Node {
+func palette(cx *core.Scope, store *herd.Store, theme *core.Signal[string], open *core.Signal[bool], settingsOpen *core.Signal[bool], toggleSidebar func(), scale *core.Signal[float32], addMachineOpen *core.Signal[bool]) core.Node {
 	return ui.CommandDialog{
 		Open: open.Get,
 		OnOpenChange: func(v bool, _ base.Reason) {
@@ -31,7 +31,7 @@ func palette(cx *core.Scope, store *herd.Store, theme *core.Signal[string], open
 			Items:       func() []base.CommandItem { return paletteItems(store) },
 			OnSelect: func(id string) {
 				open.Set(false)
-				runPaletteItem(store, theme, settingsOpen, sidebarOpen, scale, addMachineOpen, id)
+				runPaletteItem(store, theme, settingsOpen, toggleSidebar, scale, addMachineOpen, id)
 			},
 		},
 	}
@@ -112,7 +112,7 @@ func programGlyph(t herd.Terminal) *core.SVG {
 	return lucide.SquareTerminal()
 }
 
-func runPaletteItem(store *herd.Store, theme *core.Signal[string], settingsOpen, sidebarOpen *core.Signal[bool], scale *core.Signal[float32], addMachineOpen *core.Signal[bool], id string) {
+func runPaletteItem(store *herd.Store, theme *core.Signal[string], settingsOpen *core.Signal[bool], toggleSidebar func(), scale *core.Signal[float32], addMachineOpen *core.Signal[bool], id string) {
 	switch {
 	case id == "cmd:newtab":
 		store.NewTab()
@@ -194,7 +194,7 @@ func runPaletteItem(store *herd.Store, theme *core.Signal[string], settingsOpen,
 		store.Send("/refresh")
 		store.Refresh()
 	case id == "cmd:sidebar":
-		sidebarOpen.Set(!sidebarOpen.Get())
+		toggleSidebar()
 	case id == "cmd:settings":
 		settingsOpen.Set(true)
 	case strings.HasPrefix(id, "theme:"):

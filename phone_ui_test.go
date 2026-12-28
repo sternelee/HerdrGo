@@ -740,3 +740,134 @@ func TestPhoneFollowerPan(t *testing.T) {
 		t.Fatalf("panning sent Resize frames: %v", rs)
 	}
 }
+
+// A wide desktop window keeps the sidebar beside the workspace: the
+// compact one-screen layout is for narrow windows and phones.
+func TestDesktopKeepsWorkspaceLayout(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	app := nsgotest.Start(t, Root,
+		nsgotest.Size(1200, 800),
+		nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	if !app.Exists("id:tabs") {
+		t.Fatal("the desktop shell is missing the workspace tab strip")
+	}
+	if !app.Exists("id:agent-t1") {
+		t.Fatal("the desktop shell is missing the sidebar agents")
+	}
+	if app.Exists("id:sidebar-toggle") {
+		t.Fatal("the desktop shell is showing the compact sidebar screen")
+	}
+	if !app.Exists("id:sidebar-slot") {
+		t.Fatal("the desktop shell is missing its sidebar")
+	}
+}
+
+// The layout follows the window width: wide windows show the sidebar
+// beside the workspace; narrowing the window switches to one screen at a
+// time at full width (the herd list first, then the workspace); widening
+// it again restores the side-by-side layout.
+func TestResponsiveLayoutByWidth(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	app := nsgotest.Start(t, Root,
+		nsgotest.Size(1200, 800),
+		nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	app.Settle()
+	if !app.Exists("id:sidebar-slot") || !app.Exists("id:tabs") {
+		t.Fatal("a 1200 wide window should show the sidebar beside the workspace")
+	}
+
+	// Narrow to a tablet-portrait width (< 240 + 720): one screen at a time.
+	app.Resize(820, 1180)
+	app.Settle()
+	if app.Exists("id:sidebar-slot") || app.Exists("id:tabs") {
+		t.Fatal("an 820 wide window should show the herd list screen alone")
+	}
+	if !app.Exists("id:agent-t1") {
+		t.Fatal("the compact herd list screen is missing the agents")
+	}
+	app.Press("id:agent-t1")
+	app.Settle()
+	if !app.Exists("id:tabs") || !app.Exists("id:sidebar-toggle") {
+		t.Fatal("picking an agent should open the workspace screen at full width")
+	}
+	if w := app.FindMounted("id:workspace-area").Frame.Size.Width; w != 820 {
+		t.Fatalf("compact workspace is %v wide, want the window's full 820", w)
+	}
+
+	// Widen again: the sidebar and the workspace sit side by side.
+	app.Resize(1200, 800)
+	app.Settle()
+	if !app.Exists("id:sidebar-slot") {
+		t.Fatal("widening the window should restore the sidebar")
+	}
+	if w := app.FindMounted("id:workspace-area").Frame.Size.Width; w < minContentWidth {
+		t.Fatalf("wide workspace is %v wide, want at least %v", w, minContentWidth)
+	}
+}
+
+// A phone idiom is always the compact layout, whatever width it reports,
+// and a tablet idiom follows the same width breakpoint as a desktop
+// window: portrait is compact, landscape wide enough for both is wide.
+func TestPhoneAndTabletLayout(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+
+	phone := nsgotest.Start(t, Root,
+		nsgotest.Size(390, 844),
+		nsgotest.Environment(core.Environment{OS: core.OSIOS, Idiom: core.IdiomPhone}))
+	if phone.Exists("id:sidebar-slot") || !phone.Exists("id:agent-t1") {
+		t.Fatal("a phone should open on the full-width herd list")
+	}
+	phone.Press("id:agent-t1")
+	phone.Settle()
+	if !phone.Exists("id:tabs") || !phone.Exists("id:sidebar-toggle") {
+		t.Fatal("a phone should open the workspace screen at full width after picking an agent")
+	}
+	if w := phone.FindMounted("id:workspace-area").Frame.Size.Width; w != 390 {
+		t.Fatalf("phone workspace is %v wide, want the window's full 390", w)
+	}
+
+	ipad := nsgotest.Start(t, Root,
+		nsgotest.Size(820, 1180),
+		nsgotest.Environment(core.Environment{OS: core.OSIOS, Idiom: core.IdiomTablet}))
+	if ipad.Exists("id:sidebar-slot") || !ipad.Exists("id:agent-t1") {
+		t.Fatal("a portrait tablet should show the herd list screen alone")
+	}
+	ipad.Resize(1180, 820)
+	ipad.Settle()
+	if !ipad.Exists("id:sidebar-slot") || !ipad.Exists("id:tabs") {
+		t.Fatal("a landscape tablet wide enough for both should show the sidebar beside the workspace")
+	}
+}
+
+// The workspace keeps its minimum width in the wide layout: dragging the
+// sidebar wider stops at the window's edge minus minContentWidth instead
+// of squeezing the tabs and panes.
+func TestWorkspaceMinWidthWhenSidebarExpands(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	app := nsgotest.Start(t, Root,
+		nsgotest.Size(1200, 800),
+		nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	app.Settle()
+	if w := app.FindMounted("id:workspace-area").Frame.Size.Width; w < minContentWidth {
+		t.Fatalf("workspace starts %v wide, want at least %v", w, minContentWidth)
+	}
+	// Drag the sidebar's edge far to the right: the sidebar gives way and
+	// the workspace stops at its floor.
+	app.DragAt("id:sidebar-resize", core.Point{X: 1, Y: 400}, core.Point{X: 900, Y: 0})
+	app.Settle()
+	if w := app.FindMounted("id:workspace-area").Frame.Size.Width; w < minContentWidth {
+		t.Fatalf("workspace squeezed to %v after expanding the sidebar, want at least %v", w, minContentWidth)
+	}
+}

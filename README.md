@@ -107,6 +107,13 @@ On a phone the app has its own layout and terminal behaviour:
   window width with a toggle back to the list. Settings is a full screen of
   its own, and the desktop-only Relay section is left out on phones (a phone
   cannot host a core; it only has *Connect to a desktop*).
+- **The same compact layout on any narrow window.** Below 960 points (the
+  240-point sidebar plus the workspace's 720-point floor) — a portrait
+  tablet, a narrow desktop window, the web build — the app switches to the
+  one-screen layout, and back to sidebar-beside-workspace when widened or
+  rotated. The mode follows the window width live. In the wide layout the
+  sidebar gives way before the workspace: dragging its edge stops at the
+  window minus 720 points, so the tabs and panes are never squeezed.
 - **The phone never resizes the desktop's terminal.** A terminal has one
   grid size in herdr-core, shared by every viewer. The desktop is the size
   leader; the phone attaches at the core's current size and follows the
