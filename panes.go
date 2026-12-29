@@ -186,41 +186,40 @@ func (s splitNode) Render(cx *core.Scope) core.Node {
 		divider.Style.AlignSelf = core.AlignStretch
 	}
 
-	// The divider sits between the two panes; the panes' flex weights
-	// follow the live ratio without rebuilding the divider itself.
+	// The two panes and the divider between them. While a drag goes on the
+	// panes' flex weights follow the live ratio through their style alone:
+	// the nodes stay mounted, so nothing is rebuilt under the pointer and
+	// the divider keeps its gesture (a rebuilt tree replaced it and cut
+	// the drag short, and a pane remounted mid-frame could show at the
+	// wrong width). Outside a drag the weights are the layout's ratio.
+	growA := func() core.Style {
+		return core.Style{FlexGrow: growOf(st, n, true), FlexBasis: core.Pt(0), MinWidth: core.Pt(0), MinHeight: core.Pt(0), Padding: core.All(3)}
+	}
+	growB := func() core.Style {
+		return core.Style{FlexGrow: growOf(st, n, false), FlexBasis: core.Pt(0), MinWidth: core.Pt(0), MinHeight: core.Pt(0), Padding: core.All(3)}
+	}
 	return core.View{
 		Ref:   st.ref,
 		Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0), Direction: dir, Background: c.Background()},
 		Children: []core.Node{
-			core.Dynamic(func(cx *core.Scope) core.Node {
-				r := n.Ratio
-				if st.has {
-					r = st.live.Get()
-				}
-				aGrow, bGrow := r, 1-r
-				if aGrow <= 0 || bGrow <= 0 {
-					aGrow, bGrow = 0.5, 0.5
-				}
-				return core.View{Style: core.Style{FlexGrow: aGrow, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), MinHeight: core.Pt(0), Padding: core.All(3)},
-					Children: []core.Node{childA}}
-			}),
+			core.View{StyleFunc: growA, Children: []core.Node{childA}},
 			divider,
-			core.Dynamic(func(cx *core.Scope) core.Node {
-				r := n.Ratio
-				if st.has {
-					r = st.live.Get()
-				} else {
-					st.live.Get()
-				}
-				aGrow, bGrow := r, 1-r
-				if aGrow <= 0 || bGrow <= 0 {
-					aGrow, bGrow = 0.5, 0.5
-				}
-				return core.View{Style: core.Style{FlexGrow: bGrow, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), MinHeight: core.Pt(0), Padding: core.All(3)},
-					Children: []core.Node{childB}}
-			}),
+			core.View{StyleFunc: growB, Children: []core.Node{childB}},
 		},
 	}
+}
+
+// growOf is a pane's flex weight in its split: the live ratio during a
+// drag, else the layout's, each kept above a floor so neither pane closes.
+func growOf(st *splitState, n *herd.Node, first bool) float32 {
+	r := n.Ratio
+	if st.has {
+		r = st.live.Get()
+	}
+	if first {
+		return max(r, 0.02)
+	}
+	return max(1-r, 0.02)
 }
 
 // renderPane draws one pane card: a rounded card with its program header
