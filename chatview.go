@@ -278,16 +278,20 @@ func chatTurn(state *chat.ConversationState, store *herd.Store, address string, 
 			}
 			return "Worked for " + shortDuration(elapsed)
 		},
-		Working:  func() string { return "Working" },
-		Final:    func(cx *core.Scope) core.Node { return chatMarkdown(cx, func() string { return tu.Final }, running) },
-		HasFinal: func() bool { return tu.Final != "" },
-		Footer: func(cx *core.Scope) core.Node {
-			if tu.Failed && tu.Final != "" {
-				danger := ui.ColorsOf(cx).Danger()
-				return ui.Text("A stop hook failed after this reply.", 12, ui.Regular, func() core.Color { return danger })
+		Working: func() string { return "Working" },
+		Final: func(cx *core.Scope) core.Node {
+			// A failed turn says so under its reply, in the reply's own
+			// block rather than a footer row of its own with the turn's
+			// gap above it.
+			md := tu.Final
+			if note := failureNote(tu); note != "" {
+				md += "\n\n*" + note + "*"
 			}
-			return nil
+			return chatMarkdown(cx, func() string { return md }, running)
 		},
+		HasFinal: func() bool { return tu.Final != "" },
+		// Footer is folded into Final (see failureNote), keeping the turn
+		// to prompt, work and reply with no extra spaced row.
 		ShowActions: func() bool { return tu.Final != "" && !running },
 		Actions: func(cx *core.Scope) core.Node {
 			return core.View{Style: core.Style{Direction: core.Row, Gap: 4}, Children: []core.Node{
@@ -296,6 +300,18 @@ func chatTurn(state *chat.ConversationState, store *herd.Store, address string, 
 			}}
 		},
 	}
+}
+
+// failureNote is the line a failed turn shows under its reply: what
+// failed, in the agent's own terms.
+func failureNote(tu *herd.Turn) string {
+	if !tu.Failed {
+		return ""
+	}
+	if tu.Interrupted {
+		return "Conversation interrupted."
+	}
+	return "A stop hook failed after this reply."
 }
 
 func shortDuration(d time.Duration) string {

@@ -349,3 +349,48 @@ func TestPiScreenInChat(t *testing.T) {
 		t.Fatal("pi chat still shows its empty state")
 	}
 }
+
+// A codex screen in Chat: each "›" prompt is a turn, "■ Conversation
+// interrupted" closes it as a failed one and shows under the reply in
+// codex's own words, and the input box placeholder "› Ask Codex to do
+// anything" opens no turn and leaves nothing working.
+func TestCodexScreenInChat(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	f, link := startFakePhoneCore(t)
+	t.Setenv("HERDR_LINK", link)
+	f.setReadText(strings.Join([]string{
+		"› hi, just a test message",
+		"",
+		"Hello! I'm here and ready to help.",
+		"",
+		"■ Conversation interrupted - use /feedback if something went wrong",
+		"",
+		"› hi",
+		"",
+		"Hi there! What can I do for you today?",
+		"",
+		"› Ask Codex to do anything",
+	}, "\n"))
+	app := nsgotest.Start(t, Root)
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agent-d1") })
+	app.Press("id:agent-d1")
+	app.WaitUntil(8*time.Second, func() bool { return app.Exists("id:grid") })
+	app.Press("id:pane-chat")
+	app.WaitUntil(8*time.Second, func() bool { return app.Exists("id:prompt") })
+	app.Settle()
+	texts := strings.Join(app.Texts(), " ")
+	for _, want := range []string{"hi, just a test message", "Hello! I'm here", "Conversation interrupted", "Hi there! What can I do"} {
+		if !strings.Contains(texts, want) {
+			t.Fatalf("codex chat is missing %q: %s", want, texts)
+		}
+	}
+	if app.Exists("text:Working") || app.Exists("text:Stop") {
+		t.Fatal("codex chat still shows Working/Stop with the input box waiting")
+	}
+	if strings.Contains(texts, "Ask Codex to do anything") {
+		t.Fatalf("the input box placeholder leaked into the chat: %s", texts)
+	}
+}

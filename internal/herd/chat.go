@@ -46,6 +46,9 @@ type Block struct {
 	// Idle marks the agent's empty input box ("❯" on a line of its own),
 	// which a TUI agent draws once it has answered and waits again.
 	Idle bool
+	// Status marks an agent's status line under a turn, such as codex's
+	// "■ Conversation interrupted": the turn's closing footer.
+	Status bool
 }
 
 // Parse turns a terminal's screen text into blocks.
@@ -101,6 +104,11 @@ func Parse(screen string) []Block {
 		case strings.HasPrefix(lead, "Package Updates Available"):
 			flushProse()
 			inNotice = true
+		case isUserMarker(lead) && isInputBox(lead):
+			// The agent's input box waiting for the next prompt: codex's
+			// "› Ask Codex to do anything", Claude Code's and pi's bare "❯".
+			flushProse()
+			blocks = append(blocks, Block{Kind: User, Idle: true})
 		case isUserMarker(lead):
 			flushProse()
 			if text := userText(lead); text != "" {
@@ -108,6 +116,14 @@ func Parse(screen string) []Block {
 			} else {
 				blocks = append(blocks, Block{Kind: User, Idle: true})
 			}
+		case strings.HasPrefix(lead, "■"):
+			// codex's status line after a turn: "Conversation interrupted"
+			// or an error. It belongs to the turn just above, as a footer.
+			flushProse()
+			text := strings.TrimSpace(strings.TrimLeft(lead, "■ "))
+			b := Block{Kind: Prose, Text: text, Meta: true, Status: true}
+			b.Failed = strings.Contains(strings.ToLower(text), "interrupted") || strings.Contains(strings.ToLower(text), "error") || strings.Contains(strings.ToLower(text), "went wrong")
+			blocks = append(blocks, b)
 		case isPromptBubble(line, wasBlank):
 			// A TUI agent draws the prompt as a right-aligned bubble with
 			// blank lines around it; the ❯ marker is the scrollback's.
@@ -206,6 +222,12 @@ func isUserMarker(lead string) bool {
 	return strings.HasPrefix(lead, "❯") || strings.HasPrefix(lead, "›") ||
 		(strings.HasPrefix(lead, "> ") && !strings.HasPrefix(lead, ">>>"))
 }
+
+// inputBoxRe matches an agent's input box placeholder: codex's "› Ask
+// Codex to do anything". A bare marker is an input box too.
+var inputBoxRe = regexp.MustCompile(`^(❯|›)\s*(Ask .* to do|Ask .* anything|Message .*|What.*\?)?$`)
+
+func isInputBox(lead string) bool { return inputBoxRe.MatchString(lead) }
 
 // userText is what a prompt line says after its marker.
 func userText(lead string) string {
@@ -426,6 +448,9 @@ type Turn struct {
 	Done bool
 	// Failed reports a tool that failed in the turn.
 	Failed bool
+	// Interrupted marks a turn the user cut short (codex's "Conversation
+	// interrupted"), as against one where a tool or hook failed.
+	Interrupted bool
 }
 
 // Step is intermediate work: prose between tools, or a tool call with its
@@ -467,6 +492,21 @@ func ParseTranscript(screen string) Transcript {
 		if turn == nil && closed && b.Meta && b.Spent > 0 && len(tr.Turns) > 0 {
 			// The usage footer after a closed turn is its turn's.
 			tr.Turns[len(tr.Turns)-1].Spent = b.Spent
+			continue
+		}
+		if b.Status {
+			// codex's status line ends the turn it follows.
+			if turn != nil {
+				turn.Done = true
+				turn = nil
+				closed = true
+			}
+			if b.Failed && len(tr.Turns) > 0 {
+				tr.Turns[len(tr.Turns)-1].Failed = true
+				if strings.Contains(strings.ToLower(b.Text), "interrupted") {
+					tr.Turns[len(tr.Turns)-1].Interrupted = true
+				}
+			}
 			continue
 		}
 		if b.Failed && b.Meta {

@@ -350,3 +350,65 @@ func TestParseRunningWithoutInputBox(t *testing.T) {
 		t.Fatalf("a turn with no input box and no summary should be running: %+v", tr.Turns)
 	}
 }
+
+// A codex screen: "›" prompts, the agent's "• Working…" and "└" detail
+// lines, "■ Conversation interrupted" as a turn's footer, and the input
+// box placeholder "› Ask Codex to do anything" at the end, which is not
+// a prompt. Interrupted turns are done, not working, and the placeholder
+// opens no turn of its own.
+func TestParseTranscriptCodexScreen(t *testing.T) {
+	screen := strings.Join([]string{
+		"",
+		"  >_ OpenAI Codex (v0.174.0)",
+		"     ~/www/github/HerdrGo",
+		"",
+		"",
+		"› hi, just a test message",
+		"",
+		"",
+		"■ Conversation interrupted - use /feedback if something went wrong",
+		"",
+		"",
+		"› hi",
+		"",
+		"",
+		"■ Conversation interrupted - use /feedback if something went wrong",
+		"",
+		"",
+		"› Reply with exactly: hello world. Then run the shell command echo done and tell me its output.",
+		"",
+		"",
+		"• Reconnecting... 2/5 (32s • esc to interrupt)",
+		"  └ Request timed out",
+		"  └ Tip: Use ⌃x p to open presets.",
+		"",
+		"",
+		"› Ask Codex to do anything",
+		"",
+		"  GPT-6.1 Terra medium · ~/www/github/HerdrGo · hi, just a test message",
+		"  ← for agents · ? for shortcuts                                                                                    ⚠ 3 warnings · f2 to view",
+	}, "\n")
+	tr := ParseTranscript(screen)
+	if len(tr.Turns) != 3 {
+		t.Fatalf("got %d turns: %+v", len(tr.Turns), tr.Turns)
+	}
+	for i, tu := range tr.Turns {
+		if !tu.Done {
+			t.Errorf("turn %d still working: %+v", i, tu)
+		}
+		if strings.Contains(tu.Prompt, "Ask Codex") {
+			t.Errorf("turn %d took the input box for a prompt", i)
+		}
+	}
+	if !tr.Turns[0].Failed || !tr.Turns[1].Failed {
+		t.Error("interrupted turns are not marked failed")
+	}
+	if tr.Turns[2].Prompt != "Reply with exactly: hello world. Then run the shell command echo done and tell me its output." {
+		t.Errorf("prompt %q", tr.Turns[2].Prompt)
+	}
+	for _, bad := range []string{"Reconnecting", "Request timed out", "Tip:", "OpenAI Codex", "GPT-6.1", "warnings"} {
+		if tr.Turns[2].Final != "" && strings.Contains(tr.Turns[2].Final, bad) {
+			t.Errorf("codex chrome %q leaked into the reply: %q", bad, tr.Turns[2].Final)
+		}
+	}
+}
