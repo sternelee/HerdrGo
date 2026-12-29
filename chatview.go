@@ -154,34 +154,45 @@ func chatStyles(cx *core.Scope) func(textview.Part) core.Style {
 	return func(p textview.Part) core.Style { return styles()[p] }
 }
 
-// turnItem identifies one turn in the transcript's keyed list: the index
-// keeps its row, and the revision changes only when the turn's content
-// does, so a streaming last turn rebuilds alone while the completed ones
-// stay mounted (their Markdown is not parsed again on every poll).
+// turnItem identifies the transcript for the keyed list: the index keeps
+// the row, and the revision changes only when a turn's content does, so
+// a streaming last turn rebuilds alone while the completed ones stay
+// mounted (their Markdown is not parsed again on every poll).
 type turnItem struct {
-	Index   int
-	Rev     uint64
-	Running bool
+	Index int
+	Rev   uint64
 }
 
-// turnData is what a turn's row reads when it builds: the latest parsed
-// turns, replaced as the screen changes. It is plain memory, not a signal,
-// so a row that does not rebuild reads no reactive dependency.
+// turnData is what the transcript row reads when it builds: the latest
+// parsed turns, replaced as the screen changes. It is plain memory, not a
+// signal, so the row reads its reactive dependency through items alone.
 type turnData struct {
-	turns []herd.Turn
+	turns   []herd.Turn
+	running bool
 }
 
-// turnRev hashes a turn's content so a row rebuilds only when it changed.
-func turnRev(tu *herd.Turn) uint64 {
+// turnRev hashes the whole transcript so the one row rebuilds only when
+// something in it changed.
+func turnRev(turns []herd.Turn) uint64 {
 	h := fnv.New64a()
-	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\x00%d\x00%v\x00%v\x00", tu.Prompt, tu.Thought, tu.Final, tu.Elapsed, tu.Spent, tu.Done, tu.Failed)
-	for _, st := range tu.Steps {
-		fmt.Fprintf(h, "%d\x00%v\x00%v\x00%s\x00%s\x00%s\x00", st.Kind, st.Failed, st.Copy, st.Text, st.Lang, strings.Join(st.Output, "\n"))
+	for i := range turns {
+		tu := &turns[i]
+		fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\x00%d\x00%v\x00%v\x00%v\x00", tu.Prompt, tu.Thought, tu.Final, tu.Elapsed, tu.Spent, tu.Done, tu.Failed, tu.Interrupted)
+		for _, st := range tu.Steps {
+			fmt.Fprintf(h, "%d\x00%v\x00%v\x00%s\x00%s\x00%s\x00", st.Kind, st.Failed, st.Copy, st.Text, st.Lang, strings.Join(st.Output, "\n"))
+		}
 	}
 	return h.Sum64()
 }
 
 // chatConversation is the open agent's transcript as turns.
+//
+// ui/chat's Conversation spaces its rows 48 pt apart and gives each
+// chat.Turn a 16 pt inner gap, both fixed, for a page of long replies. A
+// terminal transcript is denser, so the whole transcript is one keyed
+// row that lays its turns out itself with tighter gaps: the
+// Conversation still scrolls and follows the latest turn, and the turn
+// parts are ui/chat's own (bubbles, activities, reasoning).
 func chatConversation(cx *core.Scope, store *herd.Store, address string) core.Node {
 	state := chatState(cx, address)
 	data := &turnData{}
@@ -193,12 +204,11 @@ func chatConversation(cx *core.Scope, store *herd.Store, address string) core.No
 		}
 		tr := herd.ParseTranscript(store.ScreenOf(address))
 		data.turns = tr.Turns
-		out := make([]turnItem, len(tr.Turns))
-		running := tr.Running()
-		for i := range tr.Turns {
-			out[i] = turnItem{Index: i, Rev: turnRev(&tr.Turns[i]), Running: running && i == len(tr.Turns)-1}
+		data.running = tr.Running()
+		if len(tr.Turns) == 0 {
+			return nil
 		}
-		return out
+		return []turnItem{{Index: 0, Rev: turnRev(tr.Turns)}}
 	}
 	return core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0), Overflow: core.Hidden}, Children: []core.Node{
 		// ui/chat pads the transcript 22 pt at the top for a page under a
@@ -210,16 +220,10 @@ func chatConversation(cx *core.Scope, store *herd.Store, address string) core.No
 			TestID:    "transcript",
 			JumpLabel: "Jump to latest",
 			Children: []core.Node{
-				// Only the empty state when the screen has been read and holds
-				// no turn yet: before the first read nothing shows, so the view
-				// does not flash "No messages yet.".
 				core.Show{
 					When: func() bool {
 						store.Age.Get()
-						if !store.ScreenLoaded(address) {
-							return false
-						}
-						return len(herd.ParseTranscript(store.ScreenOf(address)).Turns) == 0
+						return store.ScreenLoaded(address) && len(herd.ParseTranscript(store.ScreenOf(address)).Turns) == 0
 					},
 					Then: func(cx *core.Scope) core.Node {
 						return core.Text{Content: "No messages yet.", Style: core.Style{FontSize: 13, Color: ui.ColorsOf(cx).Muted(), Padding: core.Symmetric(24, 0)}}
@@ -228,78 +232,170 @@ func chatConversation(cx *core.Scope, store *herd.Store, address string) core.No
 				core.Each(items,
 					func(it turnItem) int { return it.Index },
 					func(cx *core.Scope, item func() turnItem, _ func() int) core.Node {
-						it := item()
-						if it.Index < 0 || it.Index >= len(data.turns) {
-							return core.View{}
-						}
-						return chatTurn(state, store, address, &data.turns[it.Index], it.Running)
+						// Each keeps this row for the one key and updates
+						// its item; the column is rebuilt by a Dynamic that
+						// reads the item, so a new screen (a bumped revision)
+						// lays the fresh turns out again.
+						return core.Dynamic(func(cx *core.Scope) core.Node {
+							item()
+							return transcriptColumn(cx, state, store, address, data)
+						})
 					}),
 			},
 		},
 	}}
 }
 
-// chatTurn is one prompt and its response.
-func chatTurn(state *chat.ConversationState, store *herd.Store, address string, tu *herd.Turn, running bool) chat.Turn {
-	steps := turnSteps(tu)
+// transcriptGap is the space between two turns.
+const transcriptGap core.Points = 10
+
+// transcriptColumn lays the turns out with the app's own spacing.
+func transcriptColumn(cx *core.Scope, state *chat.ConversationState, store *herd.Store, address string, data *turnData) core.Node {
+	turns := data.turns
+	rows := make([]core.Node, 0, len(turns))
+	for i := range turns {
+		tu := &turns[i]
+		rows = append(rows, transcriptTurn(cx, state, store, address, tu, data.running && i == len(turns)-1))
+	}
+	return core.View{Style: core.Style{Direction: core.Column, Gap: transcriptGap, MinWidth: core.Pt(0)}, Children: rows}
+}
+
+// transcriptTurn is one prompt and its response, at the app's spacing:
+// the prompt bubble, the reasoning (folded), the work folded behind a
+// summary row, the reply, and under it the actions. A running turn ends
+// with a working row instead of folding.
+func transcriptTurn(cx *core.Scope, state *chat.ConversationState, store *herd.Store, address string, tu *herd.Turn, running bool) core.Node {
+	c := ui.ColorsOf(cx)
+	steps, proseIDs := turnSteps(tu)
 	thought := tu.Thought
 	elapsed := time.Duration(tu.Elapsed) * time.Second
-	status := chat.Completed
+	foldOpen := core.NewSignal(cx, false)
+	userOpen := core.NewSignal(cx, false)
+	hasSteps := len(tu.Steps) > 0
+	hasFinal := tu.Final != ""
+	foldable := !running && hasFinal && hasSteps
+
+	prompt := core.View{Style: core.Style{AlignItems: core.AlignEnd, Gap: 2}, Children: []core.Node{
+		chat.Message{Outgoing: true, Children: []core.Node{chat.Bubble{Children: []core.Node{
+			core.Text{Content: tu.Prompt, Selectable: core.SelectableOn, TestID: "prompt"},
+		}}}},
+		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, Margin: core.Edges{Top: 2}}, Children: []core.Node{
+			ui.Text("You", 13, ui.Semibold, func() core.Color { return c.Text() }),
+			ui.Avatar{Name: "You", Size: 22},
+		}},
+	}}
+
+	var children []core.Node
+	children = append(children, prompt)
+	if thought != "" {
+		children = append(children, chat.Reasoning{Text: func() string { return thought }, Status: func() chat.Status { return chat.Completed },
+			Elapsed: func() time.Duration { return elapsed }, Conversation: state, TestID: "reasoning"})
+	}
+	if hasSteps {
+		summary := "Worked for " + shortDuration(elapsed)
+		if tu.Elapsed == 0 {
+			summary = "Worked"
+		}
+		if tu.Failed {
+			summary += " · a step failed"
+		}
+		if foldable {
+			children = append(children, foldRow(cx, summary, foldOpen, state))
+		}
+		children = append(children, core.Show{When: func() bool { return running || foldOpen.Get() }, Then: func(cx *core.Scope) core.Node {
+			return core.View{Style: core.Style{Direction: core.Column, Gap: 6, Padding: core.Edges{Left: 14}, Borders: core.Edges{Left: 1},
+				BorderColors: core.EdgeColors{Left: c.Border()}},
+				Children: []core.Node{core.Each(stepRows(steps, proseIDs), func(r stepRow) string { return r.ID },
+					func(cx *core.Scope, r func() stepRow, _ func() int) core.Node {
+						row := r()
+						if row.Prose {
+							// A prose row shows its Markdown as is.
+							return core.Dynamic(func(cx *core.Scope) core.Node {
+								a := row.Activity()
+								if a.Content == nil {
+									return core.View{}
+								}
+								return a.Content(cx)
+							})
+						}
+						return chat.ActivityRow{Activity: row.Activity, Conversation: state}
+					})}}
+		}})
+	}
 	if running {
-		status = chat.Running
+		children = append(children, workingRow(cx))
+	} else if hasFinal {
+		md := tu.Final
+		if note := failureNote(tu); note != "" {
+			md += "\n\n*" + note + "*"
+		}
+		children = append(children, chat.Message{Children: []core.Node{chatMarkdown(cx, func() string { return md }, false)}})
 	}
-	return chat.Turn{
-		Status:       func() chat.Status { return status },
-		Conversation: state,
-		TestID:       "turn",
-		User:         chat.Author{Name: "You"},
-		// No author under the reply: the pane is this one agent's
-		// conversation and its header already names it, so a per-message
-		// signature would repeat what the user knows.
-		Prompt: func(cx *core.Scope) core.Node {
-			if tu.Prompt == "" {
-				return nil
-			}
-			return chat.Message{Outgoing: true, Children: []core.Node{chat.Bubble{Children: []core.Node{
-				core.Text{Content: tu.Prompt, Selectable: core.SelectableOn, TestID: "prompt"},
-			}}}}
-		},
-		Reasoning: func(cx *core.Scope) core.Node {
-			if thought == "" {
-				return nil
-			}
-			return chat.Reasoning{Text: func() string { return thought }, Status: func() chat.Status { return chat.Completed },
-				Elapsed: func() time.Duration { return elapsed }, Conversation: state, TestID: "reasoning"}
-		},
-		Steps: steps,
-		Summary: func() string {
-			if tu.Failed {
-				return fmt.Sprintf("Worked for %s · a step failed", shortDuration(elapsed))
-			}
-			return "Worked for " + shortDuration(elapsed)
-		},
-		Working: func() string { return "Working" },
-		Final: func(cx *core.Scope) core.Node {
-			// A failed turn says so under its reply, in the reply's own
-			// block rather than a footer row of its own with the turn's
-			// gap above it.
-			md := tu.Final
-			if note := failureNote(tu); note != "" {
-				md += "\n\n*" + note + "*"
-			}
-			return chatMarkdown(cx, func() string { return md }, running)
-		},
-		HasFinal: func() bool { return tu.Final != "" },
-		// Footer is folded into Final (see failureNote), keeping the turn
-		// to prompt, work and reply with no extra spaced row.
-		ShowActions: func() bool { return tu.Final != "" && !running },
-		Actions: func(cx *core.Scope) core.Node {
-			return core.View{Style: core.Style{Direction: core.Row, Gap: 4}, Children: []core.Node{
-				chat.IconAction{Icon: lucide.Copy, Label: "Copy reply", OnPress: func() { cx.SetClipboard(tu.Final) }},
-				chat.IconAction{Icon: lucide.Terminal, Label: "Show terminal", OnPress: func() { store.ShowTerminal(address) }},
-			}}
-		},
+	if !running && hasFinal {
+		children = append(children, core.View{Style: core.Style{Direction: core.Row, Gap: 4}, Children: []core.Node{
+			chat.IconAction{Icon: lucide.Copy, Label: "Copy reply", OnPress: func() { cx.SetClipboard(tu.Final) }},
+			chat.IconAction{Icon: lucide.Terminal, Label: "Show terminal", OnPress: func() { store.ShowTerminal(address) }},
+		}})
 	}
+	_ = userOpen
+	return core.View{TestID: "turn", Style: core.Style{Direction: core.Column, Gap: 6, MinWidth: core.Pt(0)}, Children: children}
+}
+
+// stepRow is one line of a turn's folded work: a prose message between
+// tools, or a single tool activity.
+type stepRow struct {
+	ID       string
+	Prose    bool
+	Activity func() chat.Activity
+}
+
+// stepRows flattens the turn's steps into rows, one per activity, so the
+// folded list lays them out with the app's own gap.
+func stepRows(steps func() []chat.Step, proseIDs map[string]bool) func() []stepRow {
+	return func() []stepRow {
+		var out []stepRow
+		for _, st := range steps() {
+			for i, a := range st.Activities {
+				a := a
+				out = append(out, stepRow{ID: fmt.Sprintf("%s-%d", st.ID, i), Prose: proseIDs[a.ID], Activity: func() chat.Activity { return a }})
+			}
+		}
+		return out
+	}
+}
+
+// foldRow is the divider-centred summary of a completed turn's work,
+// which opens and closes the steps on a press.
+func foldRow(cx *core.Scope, label string, open *core.Signal[bool], state *chat.ConversationState) core.Node {
+	c := ui.ColorsOf(cx)
+	divider := func() core.Node {
+		return core.View{StyleFunc: func() core.Style { return core.Style{FlexGrow: 1, Height: core.Pt(1), Background: c.Border()} }}
+	}
+	button := core.View{
+		TestID:  "turn-fold",
+		OnPress: func(core.PressEvent) { open.Set(!open.Get()); state.StopFollowing() },
+		Style:   core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4, Padding: core.Symmetric(2, 6), CornerRadius: 6, Hover: &core.Style{Background: c.Hover()}},
+		Children: []core.Node{
+			ui.Text(label, 13, ui.Medium, func() core.Color { return c.Muted() }),
+			core.Dynamic(func(cx *core.Scope) core.Node {
+				icon := lucide.ChevronRight
+				if open.Get() {
+					icon = lucide.ChevronDown
+				}
+				return ui.Icon(icon, 11, func() core.Color { return c.Muted() })
+			}),
+		}}
+	return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10}, Children: []core.Node{
+		divider(), button, divider(),
+	}}
+}
+
+// workingRow is the live indicator at the end of a running turn.
+func workingRow(cx *core.Scope) core.Node {
+	c := ui.ColorsOf(cx)
+	return core.View{TestID: "working", Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{
+		ui.Text("Working", 13, ui.Medium, func() core.Color { return c.Muted() }),
+	}}
 }
 
 // failureNote is the line a failed turn shows under its reply: what
@@ -327,7 +423,8 @@ func shortDuration(d time.Duration) string {
 
 // turnSteps folds a turn's intermediate work: prose between tools as
 // messages, tools as activities with their output, and a hook that failed.
-func turnSteps(tu *herd.Turn) func() []chat.Step {
+func turnSteps(tu *herd.Turn) (func() []chat.Step, map[string]bool) {
+	proseIDs := map[string]bool{}
 	var activities []chat.Activity
 	var steps []chat.Step
 	flush := func() {
@@ -339,11 +436,15 @@ func turnSteps(tu *herd.Turn) func() []chat.Step {
 	for i, s := range tu.Steps {
 		switch s.Kind {
 		case herd.Prose:
+			// Prose between tools is a row of its own, rendered as
+			// Markdown, not an expandable tool.
 			flush()
 			text := s.Text
-			steps = append(steps, chat.Step{ID: fmt.Sprintf("prose-%d", i), Message: func(cx *core.Scope) core.Node {
-				return chatMarkdown(cx, func() string { return text }, false)
-			}})
+			steps = append(steps, chat.Step{ID: fmt.Sprintf("prose-%d", i), Activities: []chat.Activity{{
+				ID: fmt.Sprintf("prose-%d", i), Status: chat.Completed,
+				Content: func(cx *core.Scope) core.Node { return chatMarkdown(cx, func() string { return text }, false) },
+			}}})
+			proseIDs[fmt.Sprintf("prose-%d", i)] = true
 		case herd.Tool:
 			a := chat.Activity{ID: fmt.Sprintf("tool-%d", i), Icon: toolIcon(s.Text), Action: toolAction(s.Text), Detail: toolDetail(s.Text), Status: chat.Completed, Mono: true, MaxHeight: 280}
 			if s.Failed {
@@ -365,7 +466,7 @@ func turnSteps(tu *herd.Turn) func() []chat.Step {
 		}
 	}
 	flush()
-	return func() []chat.Step { return steps }
+	return func() []chat.Step { return steps }, proseIDs
 }
 
 // toolIcon, toolAction and toolDetail read a Claude Code tool line,
