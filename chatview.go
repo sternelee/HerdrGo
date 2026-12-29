@@ -162,7 +162,6 @@ type turnItem struct {
 	Index   int
 	Rev     uint64
 	Running bool
-	Name    string
 }
 
 // turnData is what a turn's row reads when it builds: the latest parsed
@@ -170,7 +169,6 @@ type turnItem struct {
 // so a row that does not rebuild reads no reactive dependency.
 type turnData struct {
 	turns []herd.Turn
-	glyph func() *core.SVG
 }
 
 // turnRev hashes a turn's content so a row rebuilds only when it changed.
@@ -195,19 +193,10 @@ func chatConversation(cx *core.Scope, store *herd.Store, address string) core.No
 		}
 		tr := herd.ParseTranscript(store.ScreenOf(address))
 		data.turns = tr.Turns
-		// Read the agent's name and glyph here, in the reactive items
-		// pass, so a turn's row holds a static func and does not watch
-		// the terminal list itself (which updates as the agent prints).
-		name := terminalDisplayName(store.Terminal(address))
-		if name == "" {
-			name = address
-		}
-		svg := terminalGlyph(store, address)
-		data.glyph = func() *core.SVG { return svg }
 		out := make([]turnItem, len(tr.Turns))
 		running := tr.Running()
 		for i := range tr.Turns {
-			out[i] = turnItem{Index: i, Rev: turnRev(&tr.Turns[i]), Running: running && i == len(tr.Turns)-1, Name: name}
+			out[i] = turnItem{Index: i, Rev: turnRev(&tr.Turns[i]), Running: running && i == len(tr.Turns)-1}
 		}
 		return out
 	}
@@ -243,18 +232,15 @@ func chatConversation(cx *core.Scope, store *herd.Store, address string) core.No
 						if it.Index < 0 || it.Index >= len(data.turns) {
 							return core.View{}
 						}
-						return chatTurn(state, store, address, &data.turns[it.Index], it.Running, it.Name, data.glyph)
+						return chatTurn(state, store, address, &data.turns[it.Index], it.Running)
 					}),
 			},
 		},
 	}}
 }
 
-// chatTurn is one prompt and its response. name and glyph are the agent's
-// own, read when the row builds so the row subscribes to no terminal
-// signal of its own (which would rebuild every turn on each terminal
-// update while an agent prints).
-func chatTurn(state *chat.ConversationState, store *herd.Store, address string, tu *herd.Turn, running bool, name string, glyph func() *core.SVG) chat.Turn {
+// chatTurn is one prompt and its response.
+func chatTurn(state *chat.ConversationState, store *herd.Store, address string, tu *herd.Turn, running bool) chat.Turn {
 	steps := turnSteps(tu)
 	thought := tu.Thought
 	elapsed := time.Duration(tu.Elapsed) * time.Second
@@ -262,15 +248,14 @@ func chatTurn(state *chat.ConversationState, store *herd.Store, address string, 
 	if running {
 		status = chat.Running
 	}
-	if name == "" {
-		name = address
-	}
 	return chat.Turn{
 		Status:       func() chat.Status { return status },
 		Conversation: state,
 		TestID:       "turn",
 		User:         chat.Author{Name: "You"},
-		Agent:        chat.Author{Name: name, Icon: glyph},
+		// No author under the reply: the pane is this one agent's
+		// conversation and its header already names it, so a per-message
+		// signature would repeat what the user knows.
 		Prompt: func(cx *core.Scope) core.Node {
 			if tu.Prompt == "" {
 				return nil
