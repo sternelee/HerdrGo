@@ -174,3 +174,59 @@ func splitNodes(tab *herd.Tab) []*herd.Node {
 	walk(tab.Root)
 	return out
 }
+
+// While the drag is held, the panes resize live: each step moves the
+// boundary before the pointer is lifted, and the layout only catches up
+// with the same ratio at the end.
+func TestDragSplitDividerResizesLive(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	app := nsgotest.Start(t, Root, nsgotest.Size(1200, 800))
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agent-t1") })
+	app.Press("id:agent-t1")
+	app.Settle()
+	app.Press("id:split-right")
+	app.Settle()
+	time.Sleep(300 * time.Millisecond)
+	app.Settle()
+	widths := func() (float32, float32) {
+		a := app.FindMounted("id:pane-t1")
+		b := app.FindMounted("id:pane-t2")
+		if a == nil || b == nil {
+			return -1, -1
+		}
+		return float32(a.Frame.Size.Width), float32(b.Frame.Size.Width)
+	}
+	a0, b0 := widths()
+	bar := app.FindMounted("id:divider-" + nodeID(app))
+	if bar == nil {
+		t.Fatal("no divider")
+	}
+	// A finger down on the bar, moved in steps and not lifted yet.
+	g := app.Touch("id:divider-"+nodeID(app), core.Point{X: bar.Frame.Size.Width / 2, Y: 200})
+	app.Settle()
+	moved := false
+	for _, dx := range []core.Points{40, 120, 200} {
+		g.Move(core.Point{X: bar.Frame.Size.Width/2 + dx, Y: 200})
+		app.Settle()
+		a, b := widths()
+		if a > a0+10 && b < b0-10 {
+			moved = true
+		}
+	}
+	if !moved {
+		a, b := widths()
+		t.Fatalf("panes did not resize while the drag was held: %v,%v -> %v,%v", a0, b0, a, b)
+	}
+	g.Lift()
+	app.Settle()
+	a1, b1 := widths()
+	if a1 <= a0 || b1 >= b0 {
+		t.Fatalf("layout did not keep the dragged ratio: %v,%v -> %v,%v", a0, b0, a1, b1)
+	}
+}
+
+func nodeID(app *nsgotest.App) string {
+	return strings.TrimPrefix(dividerID(app), "divider-")
+}

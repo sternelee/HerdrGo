@@ -211,10 +211,12 @@ func (s splitNode) Render(cx *core.Scope) core.Node {
 
 // growOf is a pane's flex weight in its split: the live ratio during a
 // drag, else the layout's, each kept above a floor so neither pane closes.
+// The live signal is read on every run, drag or not, so the style is
+// bound to it from the start and follows every step of the drag.
 func growOf(st *splitState, n *herd.Node, first bool) float32 {
-	r := n.Ratio
-	if st.has {
-		r = st.live.Get()
+	r := st.live.Get()
+	if !st.has {
+		r = n.Ratio
 	}
 	if first {
 		return max(r, 0.02)
