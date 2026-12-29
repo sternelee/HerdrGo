@@ -211,37 +211,43 @@ func chatConversation(cx *core.Scope, store *herd.Store, address string) core.No
 		}
 		return out
 	}
-	return chat.Conversation{
-		State:     state,
-		TestID:    "transcript",
-		JumpLabel: "Jump to latest",
-		Children: []core.Node{
-			// Only the empty state when the screen has been read and holds
-			// no turn yet: before the first read nothing shows, so the view
-			// does not flash "No messages yet.".
-			core.Show{
-				When: func() bool {
-					store.Age.Get()
-					if !store.ScreenLoaded(address) {
-						return false
-					}
-					return len(herd.ParseTranscript(store.ScreenOf(address)).Turns) == 0
+	return core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0), Overflow: core.Hidden}, Children: []core.Node{
+		// ui/chat pads the transcript 22 pt at the top for a page under a
+		// title bar; under the pane header the first bubble then floats
+		// too far down. Take the surplus back.
+		core.View{Style: core.Style{Margin: core.Edges{Top: core.Points(-14)}}},
+		chat.Conversation{
+			State:     state,
+			TestID:    "transcript",
+			JumpLabel: "Jump to latest",
+			Children: []core.Node{
+				// Only the empty state when the screen has been read and holds
+				// no turn yet: before the first read nothing shows, so the view
+				// does not flash "No messages yet.".
+				core.Show{
+					When: func() bool {
+						store.Age.Get()
+						if !store.ScreenLoaded(address) {
+							return false
+						}
+						return len(herd.ParseTranscript(store.ScreenOf(address)).Turns) == 0
+					},
+					Then: func(cx *core.Scope) core.Node {
+						return core.Text{Content: "No messages yet.", Style: core.Style{FontSize: 13, Color: ui.ColorsOf(cx).Muted(), Padding: core.Symmetric(24, 0)}}
+					},
 				},
-				Then: func(cx *core.Scope) core.Node {
-					return core.Text{Content: "No messages yet.", Style: core.Style{FontSize: 13, Color: ui.ColorsOf(cx).Muted(), Padding: core.Symmetric(24, 0)}}
-				},
+				core.Each(items,
+					func(it turnItem) int { return it.Index },
+					func(cx *core.Scope, item func() turnItem, _ func() int) core.Node {
+						it := item()
+						if it.Index < 0 || it.Index >= len(data.turns) {
+							return core.View{}
+						}
+						return chatTurn(state, store, address, &data.turns[it.Index], it.Running, it.Name, data.glyph)
+					}),
 			},
-			core.Each(items,
-				func(it turnItem) int { return it.Index },
-				func(cx *core.Scope, item func() turnItem, _ func() int) core.Node {
-					it := item()
-					if it.Index < 0 || it.Index >= len(data.turns) {
-						return core.View{}
-					}
-					return chatTurn(state, store, address, &data.turns[it.Index], it.Running, it.Name, data.glyph)
-				}),
 		},
-	}
+	}}
 }
 
 // chatTurn is one prompt and its response. name and glyph are the agent's
