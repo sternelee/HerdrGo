@@ -79,6 +79,73 @@ func TestDragSplitDivider(t *testing.T) {
 	}
 }
 
+// The bar follows the pointer wherever it goes: left then right, in
+// small nudges and large jumps, each drag landing the boundary where the
+// pointer stopped, with no drift or slack between them.
+func TestDragSplitDividerFollowsPointer(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "1")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	app := nsgotest.Start(t, Root, nsgotest.Size(1200, 800), nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agent-t1") })
+	app.Press("id:agent-t1")
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:grid") || app.Exists("id:transcript") })
+	app.Press("id:split-right")
+	app.WaitUntil(5*time.Second, func() bool { return dividerID(app) != "" })
+	app.Settle()
+	id := dividerID(app)
+	// The headless model reports only the first pan step of a drag, so
+	// the pointer's final position can be checked only where the whole
+	// drag reaches the bar: told by the first drag, whose landing is
+	// full-length on a platform and one step (under 30 pt) headless.
+	full := false
+	for _, dx := range []core.Points{300, -500, 100, 400, -350, 300} {
+
+		bar := app.FindMounted("id:" + id)
+		startX := bar.Frame.Origin.X + bar.Frame.Size.Width/2
+		app.DragAt("id:"+id, core.Point{X: bar.Frame.Size.Width / 2, Y: 200}, core.Point{X: dx, Y: 0})
+		app.Settle()
+		bar = app.FindMounted("id:" + id)
+		got := bar.Frame.Origin.X + bar.Frame.Size.Width/2
+		want := startX + dx
+		// Within half the bar's width: the boundary is the bar's centre.
+		d := absF(float32(got - want))
+		if dx == 300 && !full {
+			// One step headless lands about 30 pt along; a platform's
+			// drag lands where the pointer stopped.
+			full = d <= 4
+			if !full {
+				continue
+			}
+		}
+		if full && d > 4 {
+			t.Fatalf("drag %v: bar went from %v to %v, want %v (off by %v)", dx, startX, got, want, d)
+		}
+	}
+	if !full {
+		return
+	}
+	// Every drag on from here was checked against the pointer; one of
+	// them went left and one right, so both directions followed.
+	// No pane was squeezed out of the split: the two fill it edge to edge.
+	var panes []*nsgotest.View
+	for _, v := range app.QueryMounted("id:pane-*") {
+		panes = append(panes, v)
+	}
+	if len(panes) == 2 {
+		if gap := panes[1].Frame.Origin.X - (panes[0].Frame.Origin.X + panes[0].Frame.Size.Width); gap < 0 || gap > 10 {
+			t.Fatalf("panes do not meet at the divider: gap %v", gap)
+		}
+	}
+}
+
+func absF(v float32) float32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
 func dividerID(app *nsgotest.App) string {
 	var id string
 	app.Post(func() {

@@ -58,7 +58,6 @@ type splitState struct {
 	ref      *core.Ref
 	dragging *core.Signal[bool]
 	hovered  *core.Signal[bool]
-	start    *core.Signal[float32]
 	// live is the ratio the drag shows as it goes: it updates the panes
 	// at once without a layout change, which would rebuild the tree and
 	// drop the pan in progress. The drag's end writes it into the layout.
@@ -77,7 +76,6 @@ func stateOfSplit(cx *core.Scope, id string) *splitState {
 		ref:      &core.Ref{},
 		dragging: core.NewSignal(cx, false),
 		hovered:  core.NewSignal(cx, false),
-		start:    core.NewSignal(cx, float32(0)),
 		live:     core.NewSignal(cx, float32(0.5)),
 	}
 	splitStates[id] = st
@@ -121,13 +119,6 @@ func (s splitNode) Render(cx *core.Scope) core.Node {
 				st.dragging.Set(true)
 				st.live.Set(n.Ratio)
 				st.has = true
-				if b, ok := st.ref.Bounds(); ok {
-					if vertical {
-						st.start.Set(float32(b.Size.Height))
-					} else {
-						st.start.Set(float32(b.Size.Width))
-					}
-				}
 			case core.GestureEnded:
 				// The drag is over: its ratio becomes the layout's, and
 				// the tree this rebuild replaces is no longer mid-drag.
@@ -142,15 +133,26 @@ func (s splitNode) Render(cx *core.Scope) core.Node {
 				st.live.Set(n.Ratio)
 				return
 			}
-			total := st.start.Get()
+			// The boundary goes where the pointer is: measured against
+			// the split's box on every step, so the bar tracks the pointer
+			// exactly however fast it moves and whichever way it turns,
+			// with no accumulated offset to drift or slip behind.
+			b, ok := st.ref.Bounds()
+			if !ok {
+				return
+			}
+			var total, pos float32
+			if vertical {
+				total = float32(b.Size.Height)
+				pos = float32(ev.PagePosition.Y - b.Origin.Y)
+			} else {
+				total = float32(b.Size.Width)
+				pos = float32(ev.PagePosition.X - b.Origin.X)
+			}
 			if total <= 0 {
 				return
 			}
-			delta := ev.Translation.X
-			if vertical {
-				delta = ev.Translation.Y
-			}
-			st.live.Set(n.Ratio + float32(delta)/total)
+			st.live.Set(pos / total)
 		},
 		OnPress: func(ev core.PressEvent) {
 			if ev.Clicks == 2 {
