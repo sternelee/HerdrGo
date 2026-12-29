@@ -57,7 +57,14 @@ func renderNode(cx *core.Scope, store *herd.Store, theme *core.Signal[string], d
 type splitState struct {
 	ref      *core.Ref
 	dragging *core.Signal[bool]
+	hovered  *core.Signal[bool]
 	start    *core.Signal[float32]
+	// live is the ratio the drag shows as it goes: it updates the panes
+	// at once without a layout change, which would rebuild the tree and
+	// drop the pan in progress. The drag's end writes it into the layout.
+	live *core.Signal[float32]
+	// has reports whether live holds a drag's ratio yet.
+	has bool
 }
 
 var splitStates = map[string]*splitState{}
@@ -69,7 +76,9 @@ func stateOfSplit(cx *core.Scope, id string) *splitState {
 	st := &splitState{
 		ref:      &core.Ref{},
 		dragging: core.NewSignal(cx, false),
+		hovered:  core.NewSignal(cx, false),
 		start:    core.NewSignal(cx, float32(0)),
+		live:     core.NewSignal(cx, float32(0.5)),
 	}
 	splitStates[id] = st
 	return st
@@ -97,39 +106,52 @@ func (s splitNode) Render(cx *core.Scope) core.Node {
 	childB := renderNode(cx, s.store, s.theme, s.draft, s.look, s.tab, n.B)
 
 	// The divider: drag moves its share to the pointer, double-click halves.
+	// The drag is a pan gesture: the platform keeps reporting it to the bar
+	// for the whole drag once the mouse went down on it, however far the
+	// pointer travels. (A mouse-move handler only fires while the pointer
+	// is over the bar, so a quick drag slipped off the 8pt bar and the
+	// split stopped following.)
+	vertical := n.Vertical
 	divider := core.View{
 		Style:  core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
 		TestID: "divider-" + n.ID,
-		OnPressDown: func(ev core.PressEvent) {
-			st.dragging.Set(true)
-			if n.Vertical {
-				st.start.Set(float32(ev.PagePosition.Y))
-			} else {
-				st.start.Set(float32(ev.PagePosition.X))
-			}
-		},
-		OnMouseMove: func(ev core.MouseEvent) {
-			if !st.dragging.Get() || ev.PressedButton != core.MouseButtonLeft {
+		OnPan: func(ev core.PanEvent) {
+			switch ev.Phase {
+			case core.GestureBegan:
+				st.dragging.Set(true)
+				st.live.Set(n.Ratio)
+				st.has = true
+				if b, ok := st.ref.Bounds(); ok {
+					if vertical {
+						st.start.Set(float32(b.Size.Height))
+					} else {
+						st.start.Set(float32(b.Size.Width))
+					}
+				}
+			case core.GestureEnded:
+				// The drag is over: its ratio becomes the layout's, and
+				// the tree this rebuild replaces is no longer mid-drag.
+				st.dragging.Set(false)
+				r := st.live.Get()
+				st.has = false
+				s.store.SetRatio(n.ID, r)
+				return
+			case core.GestureCancelled:
+				st.dragging.Set(false)
+				st.has = false
+				st.live.Set(n.Ratio)
 				return
 			}
-			b, ok := st.ref.Bounds()
-			if !ok {
-				return
-			}
-			var total, pos float32
-			if n.Vertical {
-				total = float32(b.Size.Height)
-				pos = float32(ev.PagePosition.Y - b.Origin.Y)
-			} else {
-				total = float32(b.Size.Width)
-				pos = float32(ev.PagePosition.X - b.Origin.X)
-			}
+			total := st.start.Get()
 			if total <= 0 {
 				return
 			}
-			s.store.SetRatio(n.ID, pos/total)
+			delta := ev.Translation.X
+			if vertical {
+				delta = ev.Translation.Y
+			}
+			st.live.Set(n.Ratio + float32(delta)/total)
 		},
-		OnPressUp: func(core.PressEvent) { st.dragging.Set(false) },
 		OnPress: func(ev core.PressEvent) {
 			if ev.Clicks == 2 {
 				s.store.SetRatio(n.ID, 0.5)
@@ -137,14 +159,24 @@ func (s splitNode) Render(cx *core.Scope) core.Node {
 		},
 	}
 	gripW, gripH := core.Points(3), core.Points(30)
-	if n.Vertical {
+	if vertical {
 		gripW, gripH = 30, 3
 	}
+	// Hovering the bar lights the grip. The grip takes no pointer events
+	// itself, so the hover follows the bar's enter and leave.
+	divider.OnMouseEnter = func(core.MouseEvent) { st.hovered.Set(true) }
+	divider.OnMouseLeave = func(core.MouseEvent) { st.hovered.Set(false) }
 	divider.Children = []core.Node{core.View{
-		Style: core.Style{Width: core.Pt(gripW), Height: core.Pt(gripH), Background: c.Border(), CornerRadius: 2,
-			Hover: &core.Style{Background: c.Muted()}},
+		PointerEvents: core.PointerEventsNone,
+		StyleFunc: func() core.Style {
+			bg := c.Border()
+			if st.hovered.Get() {
+				bg = c.Muted()
+			}
+			return core.Style{Width: core.Pt(gripW), Height: core.Pt(gripH), Background: bg, CornerRadius: 2}
+		},
 	}}
-	if n.Vertical {
+	if vertical {
 		divider.Style.Height = core.Pt(8)
 		divider.Style.AlignSelf = core.AlignStretch
 	} else {
@@ -152,19 +184,39 @@ func (s splitNode) Render(cx *core.Scope) core.Node {
 		divider.Style.AlignSelf = core.AlignStretch
 	}
 
-	aGrow, bGrow := n.Ratio, 1-n.Ratio
-	if aGrow <= 0 || bGrow <= 0 {
-		aGrow, bGrow = 0.5, 0.5
-	}
+	// The divider sits between the two panes; the panes' flex weights
+	// follow the live ratio without rebuilding the divider itself.
 	return core.View{
 		Ref:   st.ref,
 		Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), MinHeight: core.Pt(0), Direction: dir, Background: c.Background()},
 		Children: []core.Node{
-			core.View{Style: core.Style{FlexGrow: aGrow, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), MinHeight: core.Pt(0), Padding: core.All(3)},
-				Children: []core.Node{childA}},
+			core.Dynamic(func(cx *core.Scope) core.Node {
+				r := n.Ratio
+				if st.has {
+					r = st.live.Get()
+				}
+				aGrow, bGrow := r, 1-r
+				if aGrow <= 0 || bGrow <= 0 {
+					aGrow, bGrow = 0.5, 0.5
+				}
+				return core.View{Style: core.Style{FlexGrow: aGrow, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), MinHeight: core.Pt(0), Padding: core.All(3)},
+					Children: []core.Node{childA}}
+			}),
 			divider,
-			core.View{Style: core.Style{FlexGrow: bGrow, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), MinHeight: core.Pt(0), Padding: core.All(3)},
-				Children: []core.Node{childB}},
+			core.Dynamic(func(cx *core.Scope) core.Node {
+				r := n.Ratio
+				if st.has {
+					r = st.live.Get()
+				} else {
+					st.live.Get()
+				}
+				aGrow, bGrow := r, 1-r
+				if aGrow <= 0 || bGrow <= 0 {
+					aGrow, bGrow = 0.5, 0.5
+				}
+				return core.View{Style: core.Style{FlexGrow: bGrow, FlexBasis: core.Pt(0), MinWidth: core.Pt(0), MinHeight: core.Pt(0), Padding: core.All(3)},
+					Children: []core.Node{childB}}
+			}),
 		},
 	}
 }
