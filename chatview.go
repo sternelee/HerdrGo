@@ -270,19 +270,16 @@ func transcriptTurn(cx *core.Scope, state *chat.ConversationState, store *herd.S
 	thought := tu.Thought
 	elapsed := time.Duration(tu.Elapsed) * time.Second
 	foldOpen := core.NewSignal(cx, false)
-	userOpen := core.NewSignal(cx, false)
 	hasSteps := len(tu.Steps) > 0
 	hasFinal := tu.Final != ""
 	foldable := !running && hasFinal && hasSteps
 
-	prompt := core.View{Style: core.Style{AlignItems: core.AlignEnd, Gap: 2}, Children: []core.Node{
+	// The prompt is a right-aligned bubble with no signature: the bubble's
+	// position already says whose side of the conversation it is on.
+	prompt := core.View{Style: core.Style{AlignItems: core.AlignEnd}, Children: []core.Node{
 		chat.Message{Outgoing: true, Children: []core.Node{chat.Bubble{Children: []core.Node{
 			core.Text{Content: tu.Prompt, Selectable: core.SelectableOn, TestID: "prompt"},
 		}}}},
-		core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, Margin: core.Edges{Top: 2}}, Children: []core.Node{
-			ui.Text("You", 13, ui.Semibold, func() core.Color { return c.Text() }),
-			ui.Avatar{Name: "You", Size: 22},
-		}},
 	}}
 
 	var children []core.Node
@@ -337,7 +334,6 @@ func transcriptTurn(cx *core.Scope, state *chat.ConversationState, store *herd.S
 			chat.IconAction{Icon: lucide.Terminal, Label: "Show terminal", OnPress: func() { store.ShowTerminal(address) }},
 		}})
 	}
-	_ = userOpen
 	return core.View{TestID: "turn", Style: core.Style{Direction: core.Column, Gap: 6, MinWidth: core.Pt(0)}, Children: children}
 }
 
