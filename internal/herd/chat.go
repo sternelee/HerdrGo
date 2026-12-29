@@ -43,6 +43,9 @@ type Block struct {
 	// Meta is a status or usage line the agent prints between turns
 	// (model name, context usage, permission mode).
 	Meta bool
+	// Idle marks the agent's empty input box ("❯" on a line of its own),
+	// which a TUI agent draws once it has answered and waits again.
+	Idle bool
 }
 
 // Parse turns a terminal's screen text into blocks.
@@ -102,6 +105,8 @@ func Parse(screen string) []Block {
 			flushProse()
 			if text := userText(lead); text != "" {
 				blocks = append(blocks, Block{Kind: User, Text: text})
+			} else {
+				blocks = append(blocks, Block{Kind: User, Idle: true})
 			}
 		case isPromptBubble(line, wasBlank):
 			// A TUI agent draws the prompt as a right-aligned bubble with
@@ -435,7 +440,10 @@ type Step struct {
 }
 
 // Running reports whether the last turn is still in progress: the agent
-// has not printed its summary yet and the screen ends without one.
+// has printed neither a summary line nor its empty input box since the
+// last prompt. A TUI agent that is waiting for the next prompt always
+// draws the input box at the end of the screen, so a turn that ends
+// without one is still being worked on.
 func (t Transcript) Running() bool {
 	if len(t.Turns) == 0 {
 		return false
@@ -473,6 +481,15 @@ func ParseTranscript(screen string) Transcript {
 			// Outside a turn the lines are the terminal's own: the agent's
 			// banner before the first prompt, hook reports and a usage
 			// footer after a closed one. They stay out of the transcript.
+			continue
+		}
+		if b.Kind == User && b.Idle {
+			// The agent's empty input box: it has answered and waits.
+			if turn != nil {
+				turn.Done = true
+				turn = nil
+				closed = true
+			}
 			continue
 		}
 		if b.Kind == User {

@@ -325,3 +325,28 @@ func TestParseCodexPromptMarker(t *testing.T) {
 		t.Fatalf("final %q", tr.Turns[0].Final)
 	}
 }
+
+// pi's start screen: the greeting turn has no "Turn took" line, but the
+// empty input box after it says the agent is waiting, not working.
+func TestParsePiGreetingIsNotRunning(t *testing.T) {
+	screen := " ❯ hi\n\n ● Hi! What would you like to work on today?\n\n ● I'm in /Users/x/HerdrGo – happy to help.\n\n ● Resumed session\n\n ~/www/github/HerdrGo (main)\n\n ❯\n ↑46k ↓4 $0.036 4.3%/1.0M (auto)\n"
+	tr := ParseTranscript(screen)
+	if len(tr.Turns) != 1 {
+		t.Fatalf("turns %+v", tr.Turns)
+	}
+	if tr.Running() {
+		t.Fatal("a turn followed by the input box reports running")
+	}
+	if tr.Turns[0].Final == "" {
+		t.Fatalf("greeting reply lost: %+v", tr.Turns[0])
+	}
+}
+
+// While the agent works there is no input box and no summary: running.
+func TestParseRunningWithoutInputBox(t *testing.T) {
+	screen := " ❯ hi\n\n ∴ Thinking: ...\n\n ● Hi!\n\n ✻ Debugging… (thinking · 13s)\n"
+	tr := ParseTranscript(screen)
+	if len(tr.Turns) != 1 || !tr.Running() {
+		t.Fatalf("a turn with no input box and no summary should be running: %+v", tr.Turns)
+	}
+}

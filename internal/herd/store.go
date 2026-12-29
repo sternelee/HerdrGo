@@ -1042,7 +1042,10 @@ func (s *Store) startPolling(address string) {
 			default:
 			}
 			text := s.readOnce(address, stop)
-			if text != last {
+			first := !s.ScreenLoaded(address)
+			if text != last || first {
+				// The first read counts even when it is empty: the chat
+				// view waits for it before showing its empty state.
 				last = text
 				still = 0
 				delay = 200 * time.Millisecond
@@ -1077,7 +1080,7 @@ func (s *Store) readOnce(address string, stop chan struct{}) string {
 		return ""
 	}
 	done := make(chan string, 1)
-	c.CallFunc("terminal.read", map[string]any{"terminal": address, "lines": 200},
+	c.CallFunc("terminal.read", map[string]any{"terminal": address},
 		func(result json.RawMessage, errText string) {
 			var reply struct {
 				Text string `json:"text"`

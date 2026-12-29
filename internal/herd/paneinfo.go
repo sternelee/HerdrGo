@@ -68,7 +68,7 @@ func (s *Store) readScreen(address string) (string, error) {
 	}
 	done := make(chan reply, 1)
 	failed := make(chan struct{}, 1)
-	err := c.CallFunc("terminal.read", map[string]any{"terminal": address, "lines": 200},
+	err := c.CallFunc("terminal.read", map[string]any{"terminal": address},
 		func(result json.RawMessage, errText string) {
 			var r reply
 			if errText == "" && json.Unmarshal(result, &r) == nil {
