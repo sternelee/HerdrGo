@@ -470,7 +470,6 @@ func peekOverlay(cx *core.Scope, store *herd.Store, theme *core.Signal[string], 
 
 // machineSheet adds an SSH machine to the core (hc machine add).
 func machineSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], target, name *core.Signal[string]) core.Node {
-	c := ui.ColorsOf(cx)
 	add := func() {
 		if target.Get() != "" {
 			store.AddMachine(name.Get(), target.Get())
@@ -484,19 +483,22 @@ func machineSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], ta
 		OnClose: func() { open.Set(false) },
 		Label:   "Add machine",
 		TestID:  "machine-sheet",
-		Children: []core.Node{
-			core.Text{Content: "Add machine", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
-			core.Text{Content: "How SSH reaches it: a host from ~/.ssh/config or user@host.",
-				Style: core.Style{FontSize: 12, Color: c.Muted()}},
-			ui.Input{Value: target.Get, OnChange: target.Set, Label: "SSH target",
-				Placeholder: "vps or you@10.0.0.7", TestID: "machine-target", OnSubmit: func(string) { add() }},
-			ui.Input{Value: name.Get, OnChange: name.Set, Label: "Name (optional)",
-				Placeholder: "What to call it here", TestID: "machine-name", OnSubmit: func(string) { add() }},
-			hStack(core.Style{Gap: 8}, []core.Node{
-				ui.Button{Text: "Cancel", Variant: ui.ButtonSecondary, OnPress: func() { open.Set(false) }, TestID: "machine-cancel"},
-				ui.Button{Text: "Add", OnPress: add, TestID: "machine-add"},
-			}),
-		},
+		Children: []core.Node{core.Dynamic(func(cx *core.Scope) core.Node {
+			c := ui.ColorsOf(cx)
+			return core.View{Style: core.Style{Gap: 12}, Children: []core.Node{
+				core.Text{Content: "Add machine", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+				core.Text{Content: "How SSH reaches it: a host from ~/.ssh/config or user@host.",
+					Style: core.Style{FontSize: 12, Color: c.Muted()}},
+				ui.Input{Value: target.Get, OnChange: target.Set, Label: "SSH target",
+					Placeholder: "vps or you@10.0.0.7", TestID: "machine-target", OnSubmit: func(string) { add() }},
+				ui.Input{Value: name.Get, OnChange: name.Set, Label: "Name (optional)",
+					Placeholder: "What to call it here", TestID: "machine-name", OnSubmit: func(string) { add() }},
+				hStack(core.Style{Gap: 8}, []core.Node{
+					ui.Button{Text: "Cancel", Variant: ui.ButtonSecondary, OnPress: func() { open.Set(false) }, TestID: "machine-cancel"},
+					ui.Button{Text: "Add", OnPress: add, TestID: "machine-add"},
+				}),
+			}}
+		})},
 	}
 }
 
@@ -1208,7 +1210,6 @@ func openRenameTab(store *herd.Store, t *herd.Tab) {
 // renameSheet edits the active tab's name; an empty name follows the
 // focused pane again.
 func renameSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], draft *core.Signal[string]) core.Node {
-	c := ui.ColorsOf(cx)
 	save := func() {
 		if renameCtl != nil {
 			for i, tab := range store.Layout.Tabs {
@@ -1225,16 +1226,22 @@ func renameSheet(cx *core.Scope, store *herd.Store, open *core.Signal[bool], dra
 		OnClose: func() { open.Set(false) },
 		Label:   "Rename tab",
 		TestID:  "rename-sheet",
-		Children: []core.Node{
-			core.Text{Content: "Rename tab", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
-			ui.Input{Value: draft.Get, OnChange: draft.Set, Label: "Tab name",
-				Placeholder: "Empty follows the pane", TestID: "rename-input",
-				OnSubmit: func(string) { save() }},
-			hStack(core.Style{Gap: 8}, []core.Node{
-				ui.Button{Text: "Cancel", Variant: ui.ButtonSecondary, OnPress: func() { open.Set(false) }, TestID: "rename-cancel"},
-				ui.Button{Text: "Rename", OnPress: save, TestID: "rename-save"},
-			}),
-		},
+		// Built from the Dynamic's palette: a theme switching the app's
+		// appearance re-inks the sheet's text instead of leaving it in the
+		// appearance it was first laid out in.
+		Children: []core.Node{core.Dynamic(func(cx *core.Scope) core.Node {
+			c := ui.ColorsOf(cx)
+			return core.View{Style: core.Style{Gap: 12}, Children: []core.Node{
+				core.Text{Content: "Rename tab", Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+				ui.Input{Value: draft.Get, OnChange: draft.Set, Label: "Tab name",
+					Placeholder: "Empty follows the pane", TestID: "rename-input",
+					OnSubmit: func(string) { save() }},
+				hStack(core.Style{Gap: 8}, []core.Node{
+					ui.Button{Text: "Cancel", Variant: ui.ButtonSecondary, OnPress: func() { open.Set(false) }, TestID: "rename-cancel"},
+					ui.Button{Text: "Rename", OnPress: save, TestID: "rename-save"},
+				}),
+			}}
+		})},
 	}
 }
 
@@ -1260,271 +1267,277 @@ func settingsSheet(cx *core.Scope, store *herd.Store, theme *core.Signal[string]
 	// rootCx outlives the Dynamic nodes below: a node's own scope is
 	// replaced when it re-renders, which would cancel the Copied timer.
 	rootCx := cx
-	opts := make([]ui.Option[string], 0, len(uiThemeNames()))
-	for _, name := range uiThemeNames() {
-		opts = append(opts, ui.Option[string]{Value: name, Label: name})
-	}
-	fontOpts := fontOptions(cx)
-	c := ui.ColorsOf(cx)
-	heading := func(text string) core.Node {
-		return core.Text{Content: text, Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}}
-	}
-	fontRow := func(label, testID string, opts []ui.Option[string], sig *core.Signal[string]) core.Node {
-		return hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
-			core.Text{Content: label, Style: core.Style{FontSize: 13, Color: c.Text(), FlexGrow: 1}},
-			ui.Select[string]{
-				Label:    label,
-				TestID:   testID,
-				Options:  opts,
-				Value:    sig.Get,
-				OnChange: sig.Set,
-				Style:    core.Style{Width: core.Pt(200)},
-			},
-		})
-	}
-	// A dialog: on a desktop a centred modal over the dimmed app, on a
-	// phone the same content as a sheet from the bottom.
-	sections := []core.Node{}
-	// herdr-core is what this app is a window onto. On a desktop, the
-	// first section says whether it is here and how to get it if not;
-	// a phone only connects to a desktop and has no core of its own.
-	if !mobileHostless(cx) {
-		sections = append(sections, coreSetupSection(rootCx, store)...)
-	}
-	sections = append(sections,
-		heading("Connect to a desktop"),
-		core.Text{
-			Content: "Paste the Mobile connect link shown on the desktop under Settings → Relay (or a LAN ws:// link). This app then reaches the desktop's herd through the relay.",
-			Style:   core.Style{FontSize: 12, Color: c.Muted()},
-		},
-		ui.Input{
-			Label:       "Desktop link",
-			Placeholder: "wss://herdr.leeapp.dev/c/…/nano",
-			Value:       phoneLink.Get,
-			OnChange: func(v string) {
-				phoneLink.Set(v)
-				if saveNow != nil {
-					saveNow()
-				}
-			},
-			OnSubmit: func(v string) { phoneConnect(v) },
-			TestID:   "phone-link",
-		},
-		hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
-			ui.Button{
-				Text: "Connect", Label: "Connect to desktop", Variant: ui.ButtonPrimary,
-				TestID: "phone-connect",
-				OnPress: func() {
-					phoneConnect(phoneLink.Get())
+	// The sections are built inside the Dynamic below, from that scope's
+	// palette, so a theme that changes the appearance re-inks the text
+	// here instead of keeping the colours it was first laid out with.
+	build := func(cx *core.Scope) []core.Node {
+		opts := make([]ui.Option[string], 0, len(uiThemeNames()))
+		for _, name := range uiThemeNames() {
+			opts = append(opts, ui.Option[string]{Value: name, Label: name})
+		}
+		fontOpts := fontOptions(cx)
+		c := ui.ColorsOf(cx)
+		heading := func(text string) core.Node {
+			return core.Text{Content: text, Style: core.Style{FontSize: 15, FontWeight: core.FontWeightSemibold, Color: c.Text()}}
+		}
+		fontRow := func(label, testID string, opts []ui.Option[string], sig *core.Signal[string]) core.Node {
+			return hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+				core.Text{Content: label, Style: core.Style{FontSize: 13, Color: c.Text(), FlexGrow: 1}},
+				ui.Select[string]{
+					Label:    label,
+					TestID:   testID,
+					Options:  opts,
+					Value:    sig.Get,
+					OnChange: sig.Set,
+					Style:    core.Style{Width: core.Pt(200)},
 				},
-			},
-			ui.Button{
-				Text: "Disconnect", Label: "Disconnect from desktop", Variant: ui.ButtonSecondary,
-				Disabled: func() bool { return store.RemoteLink() == "" },
-				TestID:   "phone-disconnect",
-				OnPress:  func() { phoneDisconnect() },
-			},
+			})
+		}
+		// A dialog: on a desktop a centred modal over the dimmed app, on a
+		// phone the same content as a sheet from the bottom.
+		sections := []core.Node{}
+		// herdr-core is what this app is a window onto. On a desktop, the
+		// first section says whether it is here and how to get it if not;
+		// a phone only connects to a desktop and has no core of its own.
+		if !mobileHostless(cx) {
+			sections = append(sections, coreSetupSection(rootCx, store)...)
+		}
+		sections = append(sections,
+			heading("Connect to a desktop"),
 			core.Text{
-				ContentFunc: func() string { return phoneLinkStatus(store) },
-				Style:       core.Style{FontSize: 12, Color: c.Muted()},
-				TestID:      "phone-link-status",
-			},
-		}),
-		heading("Terminal theme"),
-		ui.Select[string]{
-			Label:   "Theme",
-			TestID:  "theme-select",
-			Options: opts,
-			Value:   theme.Get,
-			OnChange: func(v string) {
-				theme.Set(v)
-			},
-		},
-		core.Text{
-			ContentFunc: func() string {
-				name := theme.Get()
-				if isAutoTheme(name) {
-					return "Preset: Auto — the whole app follows the window's appearance."
-				}
-				return "Preset: " + name + " — the whole app takes its " + map[bool]string{true: "dark", false: "light"}[termTheme(name, false).Dark] + " appearance."
-			},
-			Style: core.Style{FontSize: 12, Color: c.Muted()},
-		},
-		heading("Terminal font"),
-		fontRow("Terminal font", "terminal-font-select", fontOpts, termFont),
-		heading("Terminal text size"),
-		lookRow(cx, termScale, "scale", "Terminal text size", func() { adjustScale(termScale, -0.1) }, func() { adjustScale(termScale, 0.1) }),
-		hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
-			core.Text{Content: "Terminal line height", Style: core.Style{FontSize: 13, Color: c.Text(), FlexGrow: 1}},
-			lookRow(cx, lineMul, "line", "Line height", func() { adjustLook(lineMul, -0.1) }, func() { adjustLook(lineMul, 0.1) }),
-		}),
-		hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
-			core.Text{Content: "Terminal cell width", Style: core.Style{FontSize: 13, Color: c.Text(), FlexGrow: 1}},
-			lookRow(cx, cellMul, "cell", "Cell width", func() { adjustLook(cellMul, -0.1) }, func() { adjustLook(cellMul, 0.1) }),
-		}),
-		heading("Chat font"),
-		fontRow("Chat font", "chat-font-select", fontOpts, chatFont),
-		heading("Chat text size"),
-		lookRow(cx, chatScale, "chat-scale", "Chat text size", func() { adjustScale(chatScale, -0.1) }, func() { adjustScale(chatScale, 0.1) }),
-	)
-	// The desktop Relay section (run an agent, show the mobile connect
-	// link) belongs on a computer: a phone has no local core to share, so
-	// it only offers Connect to a desktop.
-	if mobileHostless(cx) == false {
-		sections = append(sections, []core.Node{
-			heading("Relay"),
-			core.Text{
-				Content: "Sync this herd with phones and the web through a relay server. Nothing dials out until a server address is set and relay sync is turned on.",
+				Content: "Paste the Mobile connect link shown on the desktop under Settings → Relay (or a LAN ws:// link). This app then reaches the desktop's herd through the relay.",
 				Style:   core.Style{FontSize: 12, Color: c.Muted()},
 			},
 			ui.Input{
-				Label:       "Relay server address",
-				Placeholder: "wss://herdr.leeapp.dev",
-				Value:       relayURL.Get,
+				Label:       "Desktop link",
+				Placeholder: "wss://herdr.leeapp.dev/c/…/nano",
+				Value:       phoneLink.Get,
 				OnChange: func(v string) {
-					trimmed := strings.TrimSpace(v)
-					// Only a complete pasted link (…/c/<code>/nano) is adopted:
-					// a link typed a key at a time is not taken mid-way.
-					if strings.HasSuffix(trimmed, "/nano") {
-						if _, err := relay.PhoneLink(trimmed); err == nil {
-							// A phone link pasted here belongs in Connect to a
-							// desktop above: take it as the desktop link.
-							phoneLink.Set(trimmed)
-							relayURL.Set("")
-							if relayOn.Get() {
-								relayOn.Set(false)
-								if remote != nil {
-									remote.Sync("", false)
-								}
-							}
-							if saveNow != nil {
-								saveNow()
-							}
-							return
-						}
-					}
-					relayURL.Set(v)
-					if relayOn.Get() {
-						if validRelayURL(v) {
-							if remote != nil {
-								remote.Sync(v, true)
-							}
-						} else {
-							relayOn.Set(false)
-							if remote != nil {
-								remote.Sync(v, false)
-							}
-						}
-					}
+					phoneLink.Set(v)
 					if saveNow != nil {
 						saveNow()
 					}
 				},
-				TestID: "relay-url",
+				OnSubmit: func(v string) { phoneConnect(v) },
+				TestID:   "phone-link",
 			},
 			hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
 				ui.Button{
-					TextFunc: func() string {
-						if relayOn.Get() {
-							return "Disable relay"
-						}
-						return "Enable relay"
-					},
-					LabelFunc: func() string {
-						if relayOn.Get() {
-							return "Disable relay"
-						}
-						return "Enable relay"
-					},
-					Variant: ui.ButtonSecondary,
-					Disabled: func() bool {
-						return strings.TrimSpace(relayURL.Get()) == ""
-					},
+					Text: "Connect", Label: "Connect to desktop", Variant: ui.ButtonPrimary,
+					TestID: "phone-connect",
 					OnPress: func() {
+						phoneConnect(phoneLink.Get())
+					},
+				},
+				ui.Button{
+					Text: "Disconnect", Label: "Disconnect from desktop", Variant: ui.ButtonSecondary,
+					Disabled: func() bool { return store.RemoteLink() == "" },
+					TestID:   "phone-disconnect",
+					OnPress:  func() { phoneDisconnect() },
+				},
+				core.Text{
+					ContentFunc: func() string { return phoneLinkStatus(store) },
+					Style:       core.Style{FontSize: 12, Color: c.Muted()},
+					TestID:      "phone-link-status",
+				},
+			}),
+			heading("Terminal theme"),
+			ui.Select[string]{
+				Label:   "Theme",
+				TestID:  "theme-select",
+				Options: opts,
+				Value:   theme.Get,
+				OnChange: func(v string) {
+					theme.Set(v)
+				},
+			},
+			core.Text{
+				ContentFunc: func() string {
+					name := theme.Get()
+					if isAutoTheme(name) {
+						return "Preset: Auto — the whole app follows the window's appearance."
+					}
+					return "Preset: " + name + " — the whole app takes its " + map[bool]string{true: "dark", false: "light"}[termTheme(name, false).Dark] + " appearance."
+				},
+				Style: core.Style{FontSize: 12, Color: c.Muted()},
+			},
+			heading("Terminal font"),
+			fontRow("Terminal font", "terminal-font-select", fontOpts, termFont),
+			heading("Terminal text size"),
+			lookRow(cx, termScale, "scale", "Terminal text size", func() { adjustScale(termScale, -0.1) }, func() { adjustScale(termScale, 0.1) }),
+			hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+				core.Text{Content: "Terminal line height", Style: core.Style{FontSize: 13, Color: c.Text(), FlexGrow: 1}},
+				lookRow(cx, lineMul, "line", "Line height", func() { adjustLook(lineMul, -0.1) }, func() { adjustLook(lineMul, 0.1) }),
+			}),
+			hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+				core.Text{Content: "Terminal cell width", Style: core.Style{FontSize: 13, Color: c.Text(), FlexGrow: 1}},
+				lookRow(cx, cellMul, "cell", "Cell width", func() { adjustLook(cellMul, -0.1) }, func() { adjustLook(cellMul, 0.1) }),
+			}),
+			heading("Chat font"),
+			fontRow("Chat font", "chat-font-select", fontOpts, chatFont),
+			heading("Chat text size"),
+			lookRow(cx, chatScale, "chat-scale", "Chat text size", func() { adjustScale(chatScale, -0.1) }, func() { adjustScale(chatScale, 0.1) }),
+		)
+		// The desktop Relay section (run an agent, show the mobile connect
+		// link) belongs on a computer: a phone has no local core to share, so
+		// it only offers Connect to a desktop.
+		if mobileHostless(cx) == false {
+			sections = append(sections, []core.Node{
+				heading("Relay"),
+				core.Text{
+					Content: "Sync this herd with phones and the web through a relay server. Nothing dials out until a server address is set and relay sync is turned on.",
+					Style:   core.Style{FontSize: 12, Color: c.Muted()},
+				},
+				ui.Input{
+					Label:       "Relay server address",
+					Placeholder: "wss://herdr.leeapp.dev",
+					Value:       relayURL.Get,
+					OnChange: func(v string) {
+						trimmed := strings.TrimSpace(v)
+						// Only a complete pasted link (…/c/<code>/nano) is adopted:
+						// a link typed a key at a time is not taken mid-way.
+						if strings.HasSuffix(trimmed, "/nano") {
+							if _, err := relay.PhoneLink(trimmed); err == nil {
+								// A phone link pasted here belongs in Connect to a
+								// desktop above: take it as the desktop link.
+								phoneLink.Set(trimmed)
+								relayURL.Set("")
+								if relayOn.Get() {
+									relayOn.Set(false)
+									if remote != nil {
+										remote.Sync("", false)
+									}
+								}
+								if saveNow != nil {
+									saveNow()
+								}
+								return
+							}
+						}
+						relayURL.Set(v)
 						if relayOn.Get() {
-							relayOn.Set(false)
-							if remote != nil {
-								remote.Sync(relayURL.Get(), false)
+							if validRelayURL(v) {
+								if remote != nil {
+									remote.Sync(v, true)
+								}
+							} else {
+								relayOn.Set(false)
+								if remote != nil {
+									remote.Sync(v, false)
+								}
 							}
-							if saveNow != nil {
-								saveNow()
-							}
-							return
 						}
-						url := normalizeRelayURL(relayURL.Get())
-						if !validRelayURL(url) {
-							relayOn.Set(false)
-							if remote != nil {
-								remote.Sync(url, false)
-							}
-							if saveNow != nil {
-								saveNow()
-							}
-							return
-						}
-						relayOn.Set(true)
 						if saveNow != nil {
 							saveNow()
 						}
-						if remote != nil {
-							remote.Sync(url, true)
-						}
 					},
-					TestID: "relay-toggle",
+					TestID: "relay-url",
 				},
-				core.Text{
-					ContentFunc: func() string {
-						url := normalizeRelayURL(relayURL.Get())
-						switch {
-						case relay.IsPhoneLink(url):
-							return "That is a mobile connect link — paste it under Connect to a desktop above"
-						case url != "" && !validRelayURL(url):
-							return "Invalid address — must start with ws:// or wss://"
-						case relayOn.Get():
-							return "On · " + url + " — Relay sync is on"
-						case url == "":
-							return "Off — Set a server address"
-						default:
-							return "Off"
-						}
+				hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+					ui.Button{
+						TextFunc: func() string {
+							if relayOn.Get() {
+								return "Disable relay"
+							}
+							return "Enable relay"
+						},
+						LabelFunc: func() string {
+							if relayOn.Get() {
+								return "Disable relay"
+							}
+							return "Enable relay"
+						},
+						Variant: ui.ButtonSecondary,
+						Disabled: func() bool {
+							return strings.TrimSpace(relayURL.Get()) == ""
+						},
+						OnPress: func() {
+							if relayOn.Get() {
+								relayOn.Set(false)
+								if remote != nil {
+									remote.Sync(relayURL.Get(), false)
+								}
+								if saveNow != nil {
+									saveNow()
+								}
+								return
+							}
+							url := normalizeRelayURL(relayURL.Get())
+							if !validRelayURL(url) {
+								relayOn.Set(false)
+								if remote != nil {
+									remote.Sync(url, false)
+								}
+								if saveNow != nil {
+									saveNow()
+								}
+								return
+							}
+							relayOn.Set(true)
+							if saveNow != nil {
+								saveNow()
+							}
+							if remote != nil {
+								remote.Sync(url, true)
+							}
+						},
+						TestID: "relay-toggle",
 					},
-					Style:  core.Style{FontSize: 12, Color: c.Muted()},
-					TestID: "relay-status",
-				},
-			}),
-			core.Dynamic(func(cx *core.Scope) core.Node {
-				link := relayLink.Get()
-				if link == "" {
-					return core.View{Style: core.Style{Height: core.Pt(0)}}
-				}
-				copyLabel := "Copy"
-				if relayCopied.Get() {
-					copyLabel = "Copied"
-				}
-				return core.View{Style: core.Style{Gap: 4}, Children: []core.Node{
-					core.Text{Content: "Mobile connect link", Style: core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
-					hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
-						core.View{Selectable: true, Style: core.Style{FlexGrow: 1}, Children: []core.Node{
-							core.Text{Content: link, Style: core.Style{FontSize: 12, Color: c.Text()}, TestID: "relay-link"},
-						}},
-						ui.Button{Text: copyLabel, Label: "Copy mobile connect link", Variant: ui.ButtonSecondary, Size: ui.SizeSmall,
-							TestID: "relay-copy", OnPress: func() {
-								copyTextToClipboard(cx, link)
-								relayCopied.Set(true)
-								// Armed under rootCx.Run: a Dynamic's own owner is
-								// replaced when the label flips, which would stop
-								// the timer before it fires.
-								rootCx.Run(func() {
-									rootCx.AfterFunc(1500*time.Millisecond, func() {
-										rootCx.Post(func() { relayCopied.Set(false) })
-									})
-								})
+					core.Text{
+						ContentFunc: func() string {
+							url := normalizeRelayURL(relayURL.Get())
+							switch {
+							case relay.IsPhoneLink(url):
+								return "That is a mobile connect link — paste it under Connect to a desktop above"
+							case url != "" && !validRelayURL(url):
+								return "Invalid address — must start with ws:// or wss://"
+							case relayOn.Get():
+								return "On · " + url + " — Relay sync is on"
+							case url == "":
+								return "Off — Set a server address"
+							default:
+								return "Off"
+							}
+						},
+						Style:  core.Style{FontSize: 12, Color: c.Muted()},
+						TestID: "relay-status",
+					},
+				}),
+				core.Dynamic(func(cx *core.Scope) core.Node {
+					link := relayLink.Get()
+					if link == "" {
+						return core.View{Style: core.Style{Height: core.Pt(0)}}
+					}
+					copyLabel := "Copy"
+					if relayCopied.Get() {
+						copyLabel = "Copied"
+					}
+					return core.View{Style: core.Style{Gap: 4}, Children: []core.Node{
+						core.Text{Content: "Mobile connect link", Style: core.Style{FontSize: 12, FontWeight: core.FontWeightSemibold, Color: c.Text()}},
+						hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+							core.View{Selectable: true, Style: core.Style{FlexGrow: 1}, Children: []core.Node{
+								core.Text{Content: link, Style: core.Style{FontSize: 12, Color: c.Text()}, TestID: "relay-link"},
 							}},
-					}),
-					core.Text{Content: "On the phone's HerdrGo: Settings → Connect to a desktop → paste this link → Connect.", Style: core.Style{FontSize: 11, Color: c.Muted()}},
-				}}
-			}),
-		}...)
+							ui.Button{Text: copyLabel, Label: "Copy mobile connect link", Variant: ui.ButtonSecondary, Size: ui.SizeSmall,
+								TestID: "relay-copy", OnPress: func() {
+									copyTextToClipboard(cx, link)
+									relayCopied.Set(true)
+									// Armed under rootCx.Run: a Dynamic's own owner is
+									// replaced when the label flips, which would stop
+									// the timer before it fires.
+									rootCx.Run(func() {
+										rootCx.AfterFunc(1500*time.Millisecond, func() {
+											rootCx.Post(func() { relayCopied.Set(false) })
+										})
+									})
+								}},
+						}),
+						core.Text{Content: "On the phone's HerdrGo: Settings → Connect to a desktop → paste this link → Connect.", Style: core.Style{FontSize: 11, Color: c.Muted()}},
+					}}
+				}),
+			}...)
+		}
+		return sections
 	}
 	// On a compact window (a phone, or a window too narrow for the sidebar
 	// beside the workspace) Settings is a full screen of its own: a long
@@ -1532,6 +1545,7 @@ func settingsSheet(cx *core.Scope, store *herd.Store, theme *core.Signal[string]
 	// hides most of it. Done or Escape closes it. A wide window keeps the
 	// centred dialog; the width is read in a Dynamic so resizing switches.
 	return core.Dynamic(func(cx *core.Scope) core.Node {
+		sections := build(cx)
 		if compactUI(cx) {
 			if !open.Get() {
 				return core.View{}

@@ -137,3 +137,40 @@ func TestSettingsDialogWidth(t *testing.T) {
 		t.Fatal("compact settings page is missing its Done button")
 	}
 }
+
+// The settings sheet's text follows a theme that changes the app's
+// appearance: it is built inside a Dynamic that reads the palette, so
+// the headings take the new ink instead of keeping the one they were
+// first laid out in (a light theme used to show headings in the dark
+// theme's near-white).
+func TestSettingsTextFollowsAppearance(t *testing.T) {
+	app := startDemo(t)
+	app.Press("id:settings-button")
+	app.Settle()
+	colorOf := func() uint32 {
+		vs := app.Query("text:Terminal theme")
+		if len(vs) == 0 {
+			t.Fatal("the Terminal theme heading is missing")
+		}
+		return uint32(vs[0].TextStyle.Color)
+	}
+	luma := func(c uint32) float32 {
+		r := float32((c >> 24) & 0xff)
+		g := float32((c >> 16) & 0xff)
+		b := float32((c >> 8) & 0xff)
+		return 0.2126*r + 0.7152*g + 0.0722*b
+	}
+	app.Post(func() { lastRootStore.Scope().SetAppearance(core.AppearanceDark) })
+	app.Settle()
+	dark := colorOf()
+	app.Post(func() { lastRootStore.Scope().SetAppearance(core.AppearanceLight) })
+	app.Settle()
+	light := colorOf()
+	if dark == light {
+		t.Fatalf("the settings heading kept its colour across appearances: %08x", dark)
+	}
+	// Dark's ink is light on a dark page; light's is dark on a light one.
+	if luma(dark) <= luma(light) {
+		t.Fatalf("the inks did not flip: dark %08x light %08x", dark, light)
+	}
+}
