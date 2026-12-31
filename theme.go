@@ -103,6 +103,10 @@ func termTheme(name string, windowDark bool) TermTheme {
 	return termThemes[1]
 }
 
+// isAutoTheme reports whether the chosen name follows the window's
+// appearance rather than forcing one.
+func isAutoTheme(name string) bool { return name == "" || name == "Auto" }
+
 // uiThemeNames is the picker's labels.
 func uiThemeNames() []string { return themeNames }
 

@@ -6,6 +6,7 @@ import (
 
 	"sternelee/herdr-go/internal/herd"
 
+	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 )
 
@@ -365,5 +366,49 @@ func TestLayoutPreset(t *testing.T) {
 	app.Settle()
 	if app.Exists("id:pane-t2") {
 		t.Fatal("single preset left an extra pane")
+	}
+}
+
+// The chosen theme drives the whole program's appearance, not only the
+// terminal: a dark preset turns the app dark, a light one light, and
+// Auto hands it back to the system.
+func TestThemeDrivesAppearance(t *testing.T) {
+	app := startDemo(t)
+	dark := func() bool {
+		var d bool
+		app.Post(func() { d = lastRootStore.Scope().Env().Dark() })
+		app.Settle()
+		return d
+	}
+	app.Press("id:palette-button")
+	app.Settle()
+	app.Type("id:palette", "theme ink")
+	app.Settle()
+	app.Press("text:Theme: Ink")
+	app.Settle()
+	if !dark() {
+		t.Fatal("choosing Ink left the app light")
+	}
+	app.Press("id:palette-button")
+	app.Settle()
+	app.Type("id:palette", "theme paper")
+	app.Settle()
+	app.Press("text:Theme: Paper")
+	app.Settle()
+	if dark() {
+		t.Fatal("choosing Paper left the app dark")
+	}
+	// Auto follows the system again: forced appearance no longer holds.
+	app.Press("id:palette-button")
+	app.Settle()
+	app.Type("id:palette", "theme auto")
+	app.Settle()
+	app.Press("text:Theme: Auto")
+	app.Settle()
+	var appr core.Appearance
+	app.Post(func() { appr = lastRootStore.Scope().Env().Appearance() })
+	app.Settle()
+	if appr != core.AppearanceSystem {
+		t.Fatalf("Auto left the appearance forced to %v", appr)
 	}
 }

@@ -145,6 +145,22 @@ func Root(cx *core.Scope) core.Node {
 		themeName = "Auto"
 	}
 	theme := core.NewSignal(cx, themeName)
+	// The chosen theme drives the whole program, not just the terminal's
+	// colors: a dark preset sets the app's appearance dark (title bar,
+	// system controls and chrome), a light one light, and Auto follows
+	// the system again. Changing it in Settings or the palette re-tints
+	// every surface at once.
+	cx.Effect(func() {
+		name := theme.Get()
+		switch {
+		case isAutoTheme(name):
+			cx.SetAppearance(core.AppearanceSystem)
+		case termTheme(name, false).Dark:
+			cx.SetAppearance(core.AppearanceDark)
+		default:
+			cx.SetAppearance(core.AppearanceLight)
+		}
+	})
 	settingsOpen := core.NewSignal(cx, false)
 	paletteOpen := core.NewSignal(cx, false)
 	termScale := core.NewSignal(cx, clampLook(saved.TerminalScale, 0.8, 1.4))
@@ -1326,7 +1342,11 @@ func settingsSheet(cx *core.Scope, store *herd.Store, theme *core.Signal[string]
 		},
 		core.Text{
 			ContentFunc: func() string {
-				return "Preset: " + theme.Get() + " — follows the window on Auto."
+				name := theme.Get()
+				if isAutoTheme(name) {
+					return "Preset: Auto — the whole app follows the window's appearance."
+				}
+				return "Preset: " + name + " — the whole app takes its " + map[bool]string{true: "dark", false: "light"}[termTheme(name, false).Dark] + " appearance."
 			},
 			Style: core.Style{FontSize: 12, Color: c.Muted()},
 		},
