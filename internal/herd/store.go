@@ -145,7 +145,10 @@ type Store struct {
 
 	pollMu  sync.Mutex
 	polling string
-	cancel  chan struct{}
+	// pollWake is signalled by a core event about the polled terminal, to
+	// cut the idle backoff short when there is output to read.
+	pollWake chan struct{}
+	cancel   chan struct{}
 
 	readers *panereaders.Readers
 	paneGen int
@@ -512,6 +515,17 @@ func (s *Store) onEvent(params json.RawMessage) {
 		s.mu.Unlock()
 		if c != nil {
 			c.Call("terminal.list", map[string]any{"all": true})
+		}
+		// Wake the open agent's poller: an event about it usually comes
+		// with new output, and the idle backoff should not delay it.
+		s.pollMu.Lock()
+		wake, polling := s.pollWake, s.polling
+		s.pollMu.Unlock()
+		if wake != nil && ev.Address == polling {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
 		}
 	case "doc":
 		s.post(func() { s.loadDoc() })
@@ -1018,6 +1032,8 @@ func (s *Store) startPolling(address string) {
 	}
 	s.cancel = make(chan struct{})
 	stop := s.cancel
+	s.pollWake = make(chan struct{}, 1)
+	wake := s.pollWake
 	s.polling = address
 	s.pollMu.Unlock()
 	s.mu.Lock()
@@ -1063,13 +1079,19 @@ func (s *Store) startPolling(address string) {
 				})
 			} else {
 				still++
-				if still >= 2 {
-					delay = 1200 * time.Millisecond
-				}
+				// Back off while the screen is still: an idle agent needs
+				// no screen reads, but a slow one must not look stalled,
+				// so the wait tops out rather than growing forever.
+				delay = min(delay*2, 5*time.Second)
 			}
 			select {
 			case <-stop:
 				return
+			case <-wake:
+				// The core said something about this terminal (a status or
+				// title change, often with output): read at once rather
+				// than after the idle backoff.
+				delay = 200 * time.Millisecond
 			case <-time.After(delay):
 			}
 		}

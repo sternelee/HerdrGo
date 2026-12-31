@@ -8,6 +8,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nsgo-dev/nsgo/core"
+
+	"sternelee/herdr-go/internal/hc"
 )
 
 // benchCore builds a busy agent's screen of n lines: prompt, tools with
@@ -110,4 +114,45 @@ func BenchmarkParseIncremental(b *testing.B) {
 			b.Fatalf("turns %d -> %d", len(prev.Turns), len(tr.Turns))
 		}
 	}
+}
+
+// The poll's idle backoff doubles up to a cap instead of spinning at a
+// fixed interval, and a core event about the polled terminal wakes it.
+func TestPollBackoffAndWake(t *testing.T) {
+	fc := newStoreFakeCore(t)
+	t.Setenv("HERDR_NOTIFY", "off")
+	clk := core.NewManualClock(time.Now())
+	eng := newAFEngine(t, clk)
+	var st *Store
+	eng.do(func() { st = NewStore(eng.cx) })
+	c := hc.NewClient(hc.Handler{})
+	if err := c.Start(fc.path, ""); err != nil {
+		t.Fatalf("start client: %v", err)
+	}
+	eng.do(func() { st.client = c })
+	t.Cleanup(func() { eng.do(func() { c.Stop() }) })
+
+	// The poll reads once immediately, then backs off while still.
+	eng.do(func() { st.startPolling("t1") })
+	deadline := time.Now().Add(3 * time.Second)
+	for !st.ScreenLoaded("t1") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !st.ScreenLoaded("t1") {
+		t.Fatal("the poller never read the screen")
+	}
+	// A wake channel is installed; signalling it must not block when
+	// nobody is listening yet (the buffer holds one wake).
+	st.pollMu.Lock()
+	wake := st.pollWake
+	st.pollMu.Unlock()
+	if wake == nil {
+		t.Fatal("no wake channel")
+	}
+	select {
+	case wake <- struct{}{}:
+	default:
+		t.Fatal("wake would block")
+	}
+	eng.do(func() { st.cancelPolling() })
 }

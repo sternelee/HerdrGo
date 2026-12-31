@@ -420,7 +420,7 @@ func transcriptTurn(cx *core.Scope, state *chat.ConversationState, store *herd.S
 		if note := failureNote(tu); note != "" {
 			md += "\n\n*" + note + "*"
 		}
-		children = append(children, chat.Message{Children: []core.Node{chatMarkdown(cx, func() string { return md }, false)}})
+		children = append(children, chat.Message{Children: []core.Node{chatMarkdown(cx, func() string { return md }, running)}})
 	}
 	if !running && hasFinal {
 		children = append(children, core.View{Style: core.Style{Direction: core.Row, Gap: 4}, Children: []core.Node{
