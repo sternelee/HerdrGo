@@ -202,7 +202,7 @@ func chatConversation(cx *core.Scope, store *herd.Store, address string) core.No
 			data.turns = nil
 			return nil
 		}
-		tr := herd.ParseTranscript(store.ScreenOf(address))
+		tr := store.TranscriptOf(address)
 		data.turns = tr.Turns
 		data.running = tr.Running()
 		if len(tr.Turns) == 0 {
@@ -223,7 +223,7 @@ func chatConversation(cx *core.Scope, store *herd.Store, address string) core.No
 				core.Show{
 					When: func() bool {
 						store.Age.Get()
-						return store.ScreenLoaded(address) && len(herd.ParseTranscript(store.ScreenOf(address)).Turns) == 0
+						return store.ScreenLoaded(address) && len(store.TranscriptOf(address).Turns) == 0
 					},
 					Then: func(cx *core.Scope) core.Node {
 						return core.Text{Content: "No messages yet.", Style: core.Style{FontSize: 13, Color: ui.ColorsOf(cx).Muted(), Padding: core.Symmetric(24, 0)}}
@@ -597,7 +597,7 @@ func matchCommands(commands []slashCommand, query string) []slashCommand {
 func chatComposer(cx *core.Scope, store *herd.Store, address string, draft *core.Signal[string], state *chat.ConversationState) core.Node {
 	// The agent is working while its last turn has no summary line yet;
 	// the terminal prints one when the turn ends.
-	running := func() bool { return herd.ParseTranscript(store.ScreenOf(address)).Running() }
+	running := func() bool { return store.TranscriptOf(address).Running() }
 	st := slashStateOf(cx, address)
 	commands := agentCommands(store, address)
 

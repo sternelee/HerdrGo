@@ -49,12 +49,23 @@ type Block struct {
 	// Status marks an agent's status line under a turn, such as codex's
 	// "■ Conversation interrupted": the turn's closing footer.
 	Status bool
+	// Offset is the byte index of this block's first line in the screen
+	// Parse was given (after the ANSI was stripped). The transcript's
+	// incremental parse uses a User block's offset to resume from the
+	// prompt of the turn still open.
+	Offset int
 }
 
 // Parse turns a terminal's screen text into blocks.
 func Parse(screen string) []Block {
 	screen = stripANSI(screen)
 	lines := strings.Split(screen, "\n")
+	offsets := make([]int, len(lines))
+	off := 0
+	for i, l := range lines {
+		offsets[i] = off
+		off += len(l) + 1
+	}
 	var blocks []Block
 	var prose []string
 	var fence []string
@@ -70,7 +81,9 @@ func Parse(screen string) []Block {
 			prose = nil
 		}
 	}
-	for _, line := range lines {
+	for li, line := range lines {
+		lineOffset := offsets[li]
+		_ = lineOffset
 		trimmed := strings.TrimRight(line, " \t")
 		// TUI agents indent their markers by a column (pi's " ❯", " ●",
 		// "   └"); the marker is what starts the line once the screen's
@@ -108,13 +121,13 @@ func Parse(screen string) []Block {
 			// The agent's input box waiting for the next prompt: codex's
 			// "› Ask Codex to do anything", Claude Code's and pi's bare "❯".
 			flushProse()
-			blocks = append(blocks, Block{Kind: User, Idle: true})
+			blocks = append(blocks, Block{Kind: User, Idle: true, Offset: lineOffset})
 		case isUserMarker(lead):
 			flushProse()
 			if text := userText(lead); text != "" {
-				blocks = append(blocks, Block{Kind: User, Text: text})
+				blocks = append(blocks, Block{Kind: User, Text: text, Offset: lineOffset})
 			} else {
-				blocks = append(blocks, Block{Kind: User, Idle: true})
+				blocks = append(blocks, Block{Kind: User, Idle: true, Offset: lineOffset})
 			}
 		case strings.HasPrefix(lead, "■"):
 			// codex's status line after a turn: "Conversation interrupted"
@@ -428,6 +441,16 @@ func stripANSI(s string) string {
 // be the one in progress.
 type Transcript struct {
 	Turns []Turn
+	// Source is the screen text it was parsed from, for a cache keyed on
+	// the text; ParseTranscript itself leaves it empty.
+	Source string
+	// OpenTurn is the index of the last turn in Turns, and OpenOffset the
+	// byte index in the parsed screen of the prompt line that started it.
+	// An incremental parse of a screen that grew at its end re-parses from
+	// that prompt and keeps the turns before it. A transcript parsed from
+	// a whole screen always has these set for its last turn.
+	OpenTurn   int
+	OpenOffset int
 }
 
 // Turn is one prompt and its response.
@@ -480,13 +503,45 @@ func (t Transcript) Running() bool {
 // starts a turn; the prose after the last tool or thought is the reply,
 // and a summary line closes the turn.
 func ParseTranscript(screen string) Transcript {
+	return parseTranscript(screen)
+}
+
+// ParseTranscriptIncremental parses a screen that has grown since prev
+// was parsed: the new screen must start with prev.Source. The turns that
+// were already closed at the old screen's end are kept; only the last
+// turn, which may still be growing, is re-parsed from the prompt line
+// that started it. If the new screen does not start with the old one
+// (the core's buffer wrapped, or the agent redrew its history), the whole
+// screen is parsed again.
+//
+// A terminal's screen grows at its end as the agent writes, so during a
+// long turn a poll re-parses only that turn instead of the whole screen.
+func ParseTranscriptIncremental(prev Transcript, new string) Transcript {
+	if prev.Source == "" || len(prev.Turns) == 0 || !strings.HasPrefix(new, prev.Source) || prev.OpenOffset <= 0 || prev.OpenOffset > len(new) {
+		return ParseTranscript(new)
+	}
+	tr := parseTranscript(new[prev.OpenOffset:])
+	kept := prev.Turns
+	if prev.OpenTurn >= 0 && prev.OpenTurn < len(prev.Turns) {
+		kept = prev.Turns[:prev.OpenTurn]
+	}
+	tr.Turns = append(append([]Turn{}, kept...), tr.Turns...)
+	tr.Source = new
+	return tr
+}
+
+// parseTranscript parses a whole screen (or a suffix that begins at a
+// prompt) into turns.
+func parseTranscript(screen string) Transcript {
 	var tr Transcript
 	var turn *Turn
 	closed := false
-	start := func(prompt string) {
+	tr.OpenTurn, tr.OpenOffset = -1, -1
+	startTurn := func(prompt string, offset int) {
 		closed = false
 		tr.Turns = append(tr.Turns, Turn{Prompt: prompt})
 		turn = &tr.Turns[len(tr.Turns)-1]
+		tr.OpenTurn, tr.OpenOffset = len(tr.Turns)-1, offset
 	}
 	for _, b := range Parse(screen) {
 		if turn == nil && closed && b.Meta && b.Spent > 0 && len(tr.Turns) > 0 {
@@ -533,7 +588,7 @@ func ParseTranscript(screen string) Transcript {
 			continue
 		}
 		if b.Kind == User {
-			start(b.Text)
+			startTurn(b.Text, b.Offset)
 			continue
 		}
 		switch {

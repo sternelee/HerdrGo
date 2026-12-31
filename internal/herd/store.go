@@ -99,6 +99,10 @@ type Store struct {
 	lastRead string
 	// screens is the last text read per address, the chat view's source.
 	screens map[string]string
+	// parsed is the parsed transcript per address, memoized on the screen
+	// text: a poll that reads the same screen (or several views asking in
+	// the same frame) parses it once, not once per view.
+	parsed map[string]Transcript
 
 	// seen remembers the status key of each agent the user has looked at.
 	seen map[string]string
@@ -1049,10 +1053,12 @@ func (s *Store) startPolling(address string) {
 				last = text
 				still = 0
 				delay = 200 * time.Millisecond
-				blocks := Parse(text)
+				// The chat parses lazily through TranscriptOf, memoized on
+				// the text; the poller only publishes the new screen and a
+				// revision. Parsing here as well doubled the work on every
+				// screen change.
 				s.setScreen(address, text)
 				s.post(func() {
-					s.Blocks.Set(blocks)
 					s.Age.Update(func(n int) int { return n + 1 })
 				})
 			} else {
@@ -1857,6 +1863,31 @@ func (s *Store) ScreenLoaded(address string) bool {
 	defer s.mu.Unlock()
 	_, ok := s.screens[address]
 	return ok
+}
+
+// TranscriptOf parses address's screen into turns, cached on the screen
+// text: a poll reads it once, and the chat's views and composer share the
+// parse instead of each re-parsing the same text (a few thousand lines
+// took tens of milliseconds per parse).
+func (s *Store) TranscriptOf(address string) Transcript {
+	s.mu.Lock()
+	text := s.screens[address]
+	prev, ok := s.parsed[address]
+	s.mu.Unlock()
+	if ok && prev.Source == text {
+		return prev
+	}
+	// A screen that only grew at its end keeps the turns already parsed:
+	// the incremental parse re-reads from the last turn's prompt.
+	tr := ParseTranscriptIncremental(prev, text)
+	tr.Source = text
+	s.mu.Lock()
+	if s.parsed == nil {
+		s.parsed = map[string]Transcript{}
+	}
+	s.parsed[address] = tr
+	s.mu.Unlock()
+	return tr
 }
 
 // Terminal is address's terminal, zero when the core has not listed it.

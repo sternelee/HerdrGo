@@ -412,3 +412,37 @@ func TestParseTranscriptCodexScreen(t *testing.T) {
 		}
 	}
 }
+
+// A screen that only grows at its end parses incrementally to exactly
+// what a full parse gives: the completed turns are kept, the last one is
+// re-read as it grows.
+func TestParseTranscriptIncrementalMatchesFull(t *testing.T) {
+	screens := []string{
+		"❯ first\n\nWorking on it.\n\n✳ Sautéed for 3s · done 1:00 PM\n\n",
+		"❯ first\n\nWorking on it.\n\n✳ Sautéed for 3s · done 1:00 PM\n\n❯ second\n\n",
+		"❯ first\n\nWorking on it.\n\n✳ Sautéed for 3s · done 1:00 PM\n\n❯ second\n\n⏺ Bash(go test ./...)\n⎿  ok\n\n",
+		"❯ first\n\nWorking on it.\n\n✳ Sautéed for 3s · done 1:00 PM\n\n❯ second\n\n⏺ Bash(go test ./...)\n⎿  ok\n\nDone with the second.\n\n✳ Sautéed for 5s · done 1:01 PM\n\n",
+		"❯ first\n\nWorking on it.\n\n✳ Sautéed for 3s · done 1:01 PM\n\n❯ second\n\n⏺ Bash(go test ./...)\n⎿  ok\n\nDone with the second.\n\n✳ Sautéed for 5s · done 1:01 PM\n\n❯ third\n\n",
+	}
+	prev := Transcript{}
+	for i, scr := range screens {
+		got := ParseTranscriptIncremental(prev, scr)
+		want := ParseTranscript(scr)
+		if len(got.Turns) != len(want.Turns) {
+			t.Fatalf("step %d: incremental %d turns, full %d", i, len(got.Turns), len(want.Turns))
+		}
+		for j := range want.Turns {
+			g, w := got.Turns[j], want.Turns[j]
+			if g.Prompt != w.Prompt || g.Final != w.Final || g.Done != w.Done || g.Elapsed != w.Elapsed || len(g.Steps) != len(w.Steps) {
+				t.Fatalf("step %d turn %d: incremental %+v\nfull %+v", i, j, g, w)
+			}
+		}
+		got.Source = scr
+		prev = got
+	}
+	// A screen that does not start with the old one is parsed fresh.
+	fresh := ParseTranscriptIncremental(prev, "❯ different\n\nreply\n")
+	if len(fresh.Turns) != 1 || fresh.Turns[0].Prompt != "different" {
+		t.Fatalf("a redrawn screen was not re-parsed: %+v", fresh.Turns)
+	}
+}
