@@ -21,6 +21,9 @@ func startDemo(t *testing.T) *nsgotest.App {
 	t.Setenv("HERDR_DEMO", "1")
 	t.Setenv("HERDR_RELAY", "off")
 	t.Setenv("HERDR_LAN", "off")
+	// Tests must not read or write the user's saved workspace: a layout
+	// from an earlier run would change the panes a test starts with.
+	t.Setenv("HERDR_PERSIST", "off")
 	return nsgotest.Start(t, Root)
 }
 
