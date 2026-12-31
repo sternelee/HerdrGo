@@ -107,6 +107,9 @@ func Root(cx *core.Scope) core.Node {
 	paneWidths = map[string]*core.Signal[float32]{}
 	resetChatState()
 	registerFonts(cx)
+	// The app's chrome draws in Tern's paper-and-ink palette: a sunken
+	// page, quiet hairlines, ink text and a restrained accent.
+	cx.SetTheme(appTheme())
 	setConfigRoot(cx)
 	winframe.FillWorkArea(cx)
 	saved := loadSettings()
@@ -810,27 +813,15 @@ func agentsSidebar(cx *core.Scope, store *herd.Store, mode *core.Signal[string],
 			},
 		},
 	}}
+	// A Tern segmented control: an outlined track with a neutral raised
+	// plate on the chosen segment, never the accent filling a row.
 	modeBar := core.View{Style: core.Style{Padding: core.Symmetric(6, 8)}, Children: []core.Node{
-		ui.ToggleGroup{Label: "Sidebar list", TestID: "sidebar-mode", Style: core.Style{FlexGrow: 1}, Children: []core.Node{
-			ui.ToggleButton{
-				Text: "Sessions", Label: "Sessions", TestID: "list-sessions",
-				On: func() bool { return normalizeSidebarMode(mode.Get()) != "agents" },
-				OnChange: func(on bool) {
-					if on {
-						mode.Set("sessions")
-					}
-				},
-			},
-			ui.ToggleButton{
-				Text: "Agents", Label: "Agents", TestID: "list-agents",
-				On: func() bool { return mode.Get() == "agents" },
-				OnChange: func(on bool) {
-					if on {
-						mode.Set("agents")
-					}
-				},
-			},
-		}},
+		sidebarSegmented(cx, "Sidebar list", "sidebar-mode", []sidebarSegment{
+			{Text: "Sessions", TestID: "list-sessions", On: func() bool { return normalizeSidebarMode(mode.Get()) != "agents" },
+				OnPress: func() { mode.Set("sessions") }},
+			{Text: "Agents", TestID: "list-agents", On: func() bool { return mode.Get() == "agents" },
+				OnPress: func() { mode.Set("agents") }},
+		}),
 	}}
 	return core.View{Style: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)}, Children: []core.Node{
 		modeBar,
@@ -1658,3 +1649,64 @@ func narrowPlaceholder(cx *core.Scope) string {
 // The window takes its screen's work area in Root (winframe.FillWorkArea);
 // a zoomed start (WindowMaximized) would race it back to the standard state.
 func main() { nsgo.Run(Root, nsgo.WindowSize(1200, 800)) }
+
+// sidebarSegment is one choice of sidebarSegmented.
+type sidebarSegment struct {
+	Text    string
+	TestID  string
+	On      func() bool
+	OnPress func()
+}
+
+// sidebarSegmented draws Tern's segmented control: a hairline-outlined
+// track whose chosen segment is a neutral fill (the text's color at low
+// opacity) with the text at full ink, the rest quiet. The accent is for
+// small marks, not for filling a row.
+func sidebarSegmented(cx *core.Scope, label, testID string, segs []sidebarSegment) core.Node {
+	c := ui.ColorsOf(cx)
+	var children []core.Node
+	for _, s := range segs {
+		seg := s
+		children = append(children, core.View{
+			Role:   core.RoleButton,
+			Label:  seg.Text,
+			TestID: seg.TestID,
+			OnPress: func(core.PressEvent) {
+				if seg.OnPress != nil {
+					seg.OnPress()
+				}
+			},
+			Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
+				Height: core.Pt(24), Padding: core.Symmetric(0, 9), CornerRadius: 4,
+				Hover: &core.Style{Background: c.Hover()}},
+			StyleFunc: func() core.Style {
+				on := seg.On != nil && seg.On()
+				st := core.Style{}
+				if on {
+					st.Background = c.Hover()
+				}
+				return st
+			},
+			Children: []core.Node{core.Text{
+				Content: seg.Text,
+				Style: core.Style{FontSize: 12, FontWeight: core.FontWeightMedium,
+					Color: segColor(c, seg)},
+				MaxLines: 1,
+			}},
+		})
+	}
+	return core.View{
+		Label: label,
+		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 2,
+			Padding: core.All(2), CornerRadius: 6, BorderWidth: 1, BorderColor: c.Border(),
+			FlexGrow: 1},
+		Children: children,
+	}
+}
+
+func segColor(c ui.Colors, seg sidebarSegment) core.Color {
+	if seg.On != nil && seg.On() {
+		return c.Text()
+	}
+	return c.Muted()
+}

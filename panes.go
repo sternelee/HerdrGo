@@ -495,15 +495,24 @@ func tabStrip(cx *core.Scope, store *herd.Store) core.Node {
 		TestID:  "new-tab",
 		OnPress: store.NewTab,
 	})
+	// Tern's flat tab row: the tabs sit directly on the page under the
+	// header, a hairline running the width below them, the open tab a
+	// lifted plate in it. No capsule track around them.
 	track := core.View{
-		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 2, Padding: core.Symmetric(2, 3),
-			CornerRadius: 17, Background: c.Inset(), BorderWidth: 1, BorderColor: c.Border()},
+		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 2, Padding: core.Symmetric(3, 8),
+			FlexGrow: 1, MinWidth: core.Pt(0)},
 		Children: items,
 	}
-	return core.Scroll{
-		Horizontal: true, HideIndicator: true, TestID: "tabs",
-		Style:    core.Style{Height: core.Pt(36), FlexShrink: core.Shrink(0), Padding: core.Symmetric(2, 8), Background: c.Background()},
-		Children: []core.Node{track},
+	return core.View{
+		TestID: "tabs",
+		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, FlexShrink: core.NoShrink,
+			Background: c.Background(), BorderColor: c.Border(),
+			Borders: core.Edges{Bottom: 1}, Height: core.Pt(40)},
+		Children: []core.Node{core.Scroll{
+			Horizontal: true, HideIndicator: true,
+			Style:    core.Style{FlexGrow: 1, MinWidth: core.Pt(0)},
+			Children: []core.Node{track},
+		}},
 	}
 }
 
@@ -514,13 +523,16 @@ func tabItem(cx *core.Scope, store *herd.Store, i int, t *herd.Tab, active bool)
 	c := ui.ColorsOf(cx)
 	style := core.Style{
 		Direction: core.Row, AlignItems: core.AlignCenter, Gap: 7, Height: core.Pt(28),
-		Padding: core.Symmetric(0, 8), CornerRadius: 14,
+		Padding: core.Symmetric(0, 9), CornerRadius: 7,
 		Hover: &core.Style{Background: c.Hover()},
 	}
 	if active {
+		// Tern's open tab: a neutral lifted plate with a hairline ring,
+		// the same on the page either appearance.
 		style.Background = c.Raised()
 		style.BorderWidth = 1
 		style.BorderColor = c.Border()
+		style.FontWeight = core.FontWeightMedium
 	}
 
 	// Tiles: the focused pane's program in front, up to three stacked.
