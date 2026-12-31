@@ -38,7 +38,8 @@ machines, agents and conversations — to the phone in your pocket.
   xterm-style emulator (cursor styles, scroll regions, SGR 16/256/truecolour
   in semicolon and colon forms, alternate screen, DEC line drawing,
   combining marks, UTF-8, wide characters, insert/origin mode, tab stops)
-  drawn in the bundled **JetBrains Mono** with per-cell colours from a
+  drawn in the bundled **JetBrains Mono Nerd Font** (JetBrains Mono plus
+  Nerd Fonts' icons, OFL) with per-cell colours from a
   **theme** (Auto, Ink, Paper, Solarized Dark/Light, Nord, Dracula) and
   scrollback you can wheel or PageUp/PageDown through. Bold brightens the
   named colours; dim, italic, strikethrough, single/double/curly/dotted/
@@ -81,6 +82,15 @@ machines, agents and conversations — to the phone in your pocket.
   phone on any network reaches it with no port forwarding and no VPN; the
   relay only ever sees the connect code's SHA-256. On the same Wi-Fi the
   phone connects directly to the desktop's LAN endpoint instead.
+
+### File icons in `ls`
+
+The terminal shows whatever the program prints, so icons in a directory
+listing come from the listing program. With the bundled Nerd Font every
+icon glyph renders: install [eza](https://eza.rocks) and use `eza --icons`
+(or alias `ls` to it), or GNU coreutils' `ls --icons`. macOS's own BSD
+`ls` prints no icons. Agent TUIs' own marks (Claude Code's logo, codex's
+marks, git and folder icons) draw too.
 
 ## Talking to herdr-core
 

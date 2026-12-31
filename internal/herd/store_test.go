@@ -406,3 +406,53 @@ func TestScreenLoaded(t *testing.T) {
 		t.Fatal("another terminal's screen leaked in")
 	}
 }
+
+// A pane in a split moves to a tab of its own, keeping its terminal; the
+// split it left folds back to the other pane.
+func TestPopPaneToNewTab(t *testing.T) {
+	fc := newStoreFakeCore(t)
+	t.Setenv("HERDR_NOTIFY", "off")
+	clk := core.NewManualClock(time.Now())
+	eng := newAFEngine(t, clk)
+	var st *Store
+	eng.do(func() { st = NewStore(eng.cx) })
+	c := hc.NewClient(hc.Handler{})
+	if err := c.Start(fc.path, ""); err != nil {
+		t.Fatalf("start client: %v", err)
+	}
+	eng.do(func() { st.client = c })
+	t.Cleanup(func() { eng.do(func() { c.Stop() }) })
+
+	eng.do(func() {
+		st.Terminals.Set([]Terminal{{Address: "t1", State: "live"}, {Address: "t2", State: "live"}})
+		st.Layout.OpenAddress("t1")
+		st.Layout.Split("", false, "t2")
+	})
+	tabsBefore := 0
+	eng.do(func() { tabsBefore = len(st.Layout.Tabs) })
+	var second string
+	eng.do(func() {
+		for _, p := range AllPanes(st.Layout.ActiveTab()) {
+			if p.Address == "t2" {
+				second = p.ID
+			}
+		}
+	})
+	if second == "" {
+		t.Fatal("no split pane")
+	}
+	eng.do(func() { st.PopPaneToNewTab(second) })
+	eng.do(func() {
+		if len(st.Layout.Tabs) != tabsBefore+1 {
+			t.Fatalf("tabs %d -> %d, want one more", tabsBefore, len(st.Layout.Tabs))
+		}
+		nt := st.Layout.ActiveTab()
+		if len(AllPanes(nt)) != 1 || AllPanes(nt)[0].Address != "t2" {
+			t.Fatalf("new tab %+v", AllPanes(nt))
+		}
+		prev := st.Layout.Tabs[tabsBefore-1]
+		if len(AllPanes(prev)) != 1 || AllPanes(prev)[0].Address != "t1" {
+			t.Fatalf("the split did not fold back to t1: %+v", AllPanes(prev))
+		}
+	})
+}

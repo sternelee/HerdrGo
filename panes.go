@@ -244,8 +244,14 @@ func renderPane(cx *core.Scope, store *herd.Store, theme *core.Signal[string], d
 		chatLabel = "Show terminal"
 		chatIcon = lucide.Terminal
 	}
+	// The focused pane's actions. A narrow pane (one of three or more)
+	// keeps only the close button; the rest appear as the pane widens.
+	width := paneWidthOf(cx, p.ID)
 	var buttons []core.Node
 	if focused {
+		w := width.Get()
+		// Splitting and closing are the pane's basic actions, shown at any
+		// width; the extras (pop out, chat, zoom) join as it widens.
 		buttons = append(buttons,
 			ui.Button{
 				Icon: lucide.Columns2, Label: "Split right", Variant: ui.ButtonGhost, Size: ui.SizeSmall,
@@ -257,25 +263,40 @@ func renderPane(cx *core.Scope, store *herd.Store, theme *core.Signal[string], d
 				TestID:  "split-down",
 				OnPress: func() { store.SplitPane(p.ID, true) },
 			},
-			ui.Button{
-				Icon: chatIcon, Label: chatLabel, Variant: ui.ButtonGhost, Size: ui.SizeSmall,
-				TestID:  "pane-chat",
-				OnPress: func() { store.TogglePaneChat(p.ID) },
-			},
-			ui.Button{
-				Icon: lucide.Maximize2, Label: zoomLabel, Variant: ui.ButtonGhost, Size: ui.SizeSmall,
-				TestID:  "pane-zoom",
-				OnPress: func() { store.ToggleZoom(p.ID) },
-			},
-			ui.Button{
-				Icon: lucide.X, Label: "Close pane", Variant: ui.ButtonGhost, Size: ui.SizeSmall,
-				TestID:  "pane-close",
-				OnPress: func() { store.ClosePane(p.ID) },
-			},
 		)
+		if w >= 320 && len(herd.AllPanes(tab)) > 1 {
+			// Only in a split: a single pane has nothing to move out.
+			buttons = append(buttons, ui.Button{
+				Icon: lucide.SquareSplitHorizontal, Label: "Move to new tab", Variant: ui.ButtonGhost, Size: ui.SizeSmall,
+				TestID:  "pane-popout",
+				OnPress: func() { store.PopPaneToNewTab(p.ID) },
+			})
+		}
+		if w >= 220 {
+			buttons = append(buttons,
+				ui.Button{
+					Icon: chatIcon, Label: chatLabel, Variant: ui.ButtonGhost, Size: ui.SizeSmall,
+					TestID:  "pane-chat",
+					OnPress: func() { store.TogglePaneChat(p.ID) },
+				},
+			)
+		}
+		if w >= 180 {
+			buttons = append(buttons,
+				ui.Button{
+					Icon: lucide.Maximize2, Label: zoomLabel, Variant: ui.ButtonGhost, Size: ui.SizeSmall,
+					TestID:  "pane-zoom",
+					OnPress: func() { store.ToggleZoom(p.ID) },
+				},
+			)
+		}
+		buttons = append(buttons, ui.Button{
+			Icon: lucide.X, Label: "Close pane", Variant: ui.ButtonGhost, Size: ui.SizeSmall,
+			TestID:  "pane-close",
+			OnPress: func() { store.ClosePane(p.ID) },
+		})
 	}
 
-	width := paneWidthOf(cx, p.ID)
 	header := core.Dynamic(func(cx *core.Scope) core.Node {
 		w := width.Get()
 		children := []core.Node{programTile(cx, prog, 18, 15)}
@@ -637,11 +658,12 @@ func tabTitle(store *herd.Store, t *herd.Tab) string {
 			return terminalName(store, p.Address)
 		}
 	}
-	// A dead address is not a name: fall back to the title or "Tab".
+	// An empty tab (a shell still starting) gets a quiet name rather than
+	// the literal word "Tab", which said nothing.
 	if t.Title != "" {
 		return t.Title
 	}
-	return "Tab"
+	return "Shell"
 }
 
 func index2str(i int) string {

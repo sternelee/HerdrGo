@@ -1277,7 +1277,14 @@ func settingsSheet(cx *core.Scope, store *herd.Store, theme *core.Signal[string]
 	}
 	// A dialog: on a desktop a centred modal over the dimmed app, on a
 	// phone the same content as a sheet from the bottom.
-	sections := []core.Node{
+	sections := []core.Node{}
+	// herdr-core is what this app is a window onto. On a desktop, the
+	// first section says whether it is here and how to get it if not;
+	// a phone only connects to a desktop and has no core of its own.
+	if !mobileHostless(cx) {
+		sections = append(sections, coreSetupSection(rootCx, store)...)
+	}
+	sections = append(sections,
 		heading("Connect to a desktop"),
 		core.Text{
 			Content: "Paste the Mobile connect link shown on the desktop under Settings → Relay (or a LAN ws:// link). This app then reaches the desktop's herd through the relay.",
@@ -1348,7 +1355,7 @@ func settingsSheet(cx *core.Scope, store *herd.Store, theme *core.Signal[string]
 		fontRow("Chat font", "chat-font-select", fontOpts, chatFont),
 		heading("Chat text size"),
 		lookRow(cx, chatScale, "chat-scale", "Chat text size", func() { adjustScale(chatScale, -0.1) }, func() { adjustScale(chatScale, 0.1) }),
-	}
+	)
 	// The desktop Relay section (run an agent, show the mobile connect
 	// link) belongs on a computer: a phone has no local core to share, so
 	// it only offers Connect to a desktop.

@@ -236,8 +236,8 @@ func TestLayoutIDsSpaceAndTabTitle(t *testing.T) {
 		func(a, b []herd.Terminal) bool { return len(a) == len(b) })}
 	store.Terminals.Set([]herd.Terminal{{Address: "t1", State: "live", Name: "shell"}})
 	dead := &herd.Tab{ID: "tab-d", Root: &herd.Node{ID: "n1", Pane: &herd.Pane{ID: "p1", Address: "t10p"}}, Focus: "p1"}
-	if got := tabTitle(store, dead); got != "Tab" {
-		t.Fatalf("dead tab title = %q, want Tab", got)
+	if got := tabTitle(store, dead); got != "Shell" {
+		t.Fatalf("dead tab title = %q, want Shell (no address shown)", got)
 	}
 	titled := &herd.Tab{ID: "tab-t", Title: "work", Root: dead.Root, Focus: "p1"}
 	if got := tabTitle(store, titled); got != "work" {

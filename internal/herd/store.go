@@ -1954,3 +1954,38 @@ func (s *Store) ShowTerminal(address string) {
 		s.TogglePaneChat(p.ID)
 	}
 }
+
+// PopPaneToNewTab moves a pane out of a split into a tab of its own,
+// without stopping its terminal: the pane leaves the split (which folds
+// around it), and a new tab shows the same address. A tab with a single
+// pane has nothing to pop.
+func (s *Store) PopPaneToNewTab(paneID string) {
+	s.markShownOwned()
+	tab := s.Layout.ActiveTab()
+	if tab == nil || len(AllPanes(tab)) < 2 {
+		return
+	}
+	_, p := FindPane(tab, paneID)
+	if p == nil || p.Address == "" {
+		return
+	}
+	address, chat := p.Address, p.Chat
+	removeLeaf(tab, paneID)
+	if _, fp := FindPane(tab, tab.Focus); fp == nil {
+		if rest := AllPanes(tab); len(rest) > 0 {
+			tab.Focus = rest[0].ID
+		}
+	}
+	if tab.Zoom == paneID {
+		tab.Zoom = ""
+	}
+	nt := s.Layout.NewTab()
+	panes := AllPanes(nt)
+	if len(panes) == 0 {
+		return
+	}
+	panes[0].Address = address
+	panes[0].Chat = chat
+	s.syncPanes()
+	s.layoutChanged(nil)
+}
