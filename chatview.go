@@ -8,6 +8,7 @@ package main
 import (
 	"fmt"
 	"hash/fnv"
+	"strconv"
 	"strings"
 	"time"
 
@@ -169,17 +170,82 @@ type turnItem struct {
 type turnData struct {
 	turns   []herd.Turn
 	running bool
+	// steps caches a turn's built chat steps by the turn's content
+	// revision: a poll that only extends the last turn does not rebuild
+	// the completed turns' steps (activities, Markdown closures and maps)
+	// along with it.
+	steps map[uint64]cachedSteps
+}
+
+type cachedSteps struct {
+	steps    func() []chat.Step
+	proseIDs map[string]bool
+}
+
+// stepsOf builds a turn's steps once per content revision.
+func (d *turnData) stepsOf(tu *herd.Turn) (func() []chat.Step, map[string]bool) {
+	rev := turnRev([]herd.Turn{*tu})
+	if d.steps != nil {
+		if c, ok := d.steps[rev]; ok {
+			return c.steps, c.proseIDs
+		}
+	}
+	steps, proseIDs := turnSteps(tu)
+	if d.steps == nil {
+		d.steps = map[uint64]cachedSteps{}
+	}
+	// Keep the cache small: entries whose turn has changed are dropped
+	// when it grows past the transcript's size.
+	if len(d.steps) > len(d.turns)+8 {
+		d.steps = map[uint64]cachedSteps{}
+	}
+	d.steps[rev] = cachedSteps{steps: steps, proseIDs: proseIDs}
+	return steps, proseIDs
 }
 
 // turnRev hashes the whole transcript so the one row rebuilds only when
 // something in it changed.
 func turnRev(turns []herd.Turn) uint64 {
 	h := fnv.New64a()
+	// Bytes are written directly: formatting every field (the previous
+	// version's Fprintf) dominated the cost of hashing a long transcript,
+	// which the chat does on every screen change.
+	var scratch [24]byte
+	put := func(s string) {
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+	}
+	num := func(n int) {
+		h.Write(strconv.AppendInt(scratch[:0], int64(n), 10))
+		h.Write([]byte{0})
+	}
+	flag := func(v bool) {
+		if v {
+			h.Write([]byte{1, 0})
+		} else {
+			h.Write([]byte{0, 0})
+		}
+	}
 	for i := range turns {
 		tu := &turns[i]
-		fmt.Fprintf(h, "%s\x00%s\x00%s\x00%d\x00%d\x00%v\x00%v\x00%v\x00", tu.Prompt, tu.Thought, tu.Final, tu.Elapsed, tu.Spent, tu.Done, tu.Failed, tu.Interrupted)
+		put(tu.Prompt)
+		put(tu.Thought)
+		put(tu.Final)
+		num(tu.Elapsed)
+		num(tu.Spent)
+		flag(tu.Done)
+		flag(tu.Failed)
+		flag(tu.Interrupted)
 		for _, st := range tu.Steps {
-			fmt.Fprintf(h, "%d\x00%v\x00%v\x00%s\x00%s\x00%s\x00", st.Kind, st.Failed, st.Copy, st.Text, st.Lang, strings.Join(st.Output, "\n"))
+			num(int(st.Kind))
+			flag(st.Failed)
+			flag(st.Copy)
+			put(st.Text)
+			put(st.Lang)
+			for _, line := range st.Output {
+				put(line)
+			}
+			h.Write([]byte{0})
 		}
 	}
 	return h.Sum64()
@@ -250,23 +316,51 @@ func chatConversation(cx *core.Scope, store *herd.Store, address string) core.No
 const transcriptGap core.Points = 10
 
 // transcriptColumn lays the turns out with the app's own spacing.
+// rowOf identifies one turn in the column: the index keeps its row, and
+// the revision changes only when that turn's content (or its running
+// state) does, so a poll that grows only the last turn leaves the other
+// turns' rows mounted, their Markdown included.
+type rowOf struct {
+	Index   int
+	Rev     uint64
+	Running bool
+}
+
 func transcriptColumn(cx *core.Scope, state *chat.ConversationState, store *herd.Store, address string, data *turnData) core.Node {
-	turns := data.turns
-	rows := make([]core.Node, 0, len(turns))
-	for i := range turns {
-		tu := &turns[i]
-		rows = append(rows, transcriptTurn(cx, state, store, address, tu, data.running && i == len(turns)-1))
+	items := func() []rowOf {
+		out := make([]rowOf, len(data.turns))
+		for i := range data.turns {
+			tu := &data.turns[i]
+			rev := turnRev([]herd.Turn{*tu})
+			running := data.running && i == len(data.turns)-1
+			if running {
+				rev++
+			}
+			out[i] = rowOf{Index: i, Rev: rev, Running: running}
+		}
+		return out
 	}
-	return core.View{Style: core.Style{Direction: core.Column, Gap: transcriptGap, MinWidth: core.Pt(0)}, Children: rows}
+	return core.View{Style: core.Style{Direction: core.Column, Gap: transcriptGap, MinWidth: core.Pt(0)}, Children: []core.Node{
+		core.Each(items, func(r rowOf) int { return r.Index },
+			func(cx *core.Scope, item func() rowOf, _ func() int) core.Node {
+				return core.Dynamic(func(cx *core.Scope) core.Node {
+					r := item()
+					if r.Index < 0 || r.Index >= len(data.turns) {
+						return core.View{}
+					}
+					return transcriptTurn(cx, state, store, address, &data.turns[r.Index], r.Running, data)
+				})
+			}),
+	}}
 }
 
 // transcriptTurn is one prompt and its response, at the app's spacing:
 // the prompt bubble, the reasoning (folded), the work folded behind a
 // summary row, the reply, and under it the actions. A running turn ends
 // with a working row instead of folding.
-func transcriptTurn(cx *core.Scope, state *chat.ConversationState, store *herd.Store, address string, tu *herd.Turn, running bool) core.Node {
+func transcriptTurn(cx *core.Scope, state *chat.ConversationState, store *herd.Store, address string, tu *herd.Turn, running bool, data *turnData) core.Node {
 	c := ui.ColorsOf(cx)
-	steps, proseIDs := turnSteps(tu)
+	steps, proseIDs := data.stepsOf(tu)
 	thought := tu.Thought
 	elapsed := time.Duration(tu.Elapsed) * time.Second
 	foldOpen := core.NewSignal(cx, false)
