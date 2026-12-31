@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -38,6 +39,12 @@ type fakePhoneCore struct {
 	conns   []*websocket.Conn
 	// attachCols/Rows is the size the phone asked for when attaching.
 	attachCols, attachRows int
+	// keys are the key names terminal.keys was asked for, oldest first,
+	// and sends the lines terminal.send typed: what the chat's choice
+	// buttons answer a dialog with.
+	keys  [][]string
+	sends []string
+
 	// resizes are the KindResize frames the phone sent (a follower sends
 	// none).
 	resizes [][2]int
@@ -221,6 +228,32 @@ func (f *fakePhoneCore) servePlain(st *wsStream) {
 		case "doc.get":
 			st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID,
 				"error": map[string]any{"code": -32000, "message": "no doc"}})
+		case "terminal.keys":
+			var p struct {
+				Params struct {
+					Keys []string `json:"keys"`
+				} `json:"params"`
+			}
+			_ = json.Unmarshal(line, &p)
+			f.mu.Lock()
+			f.keys = append(f.keys, p.Params.Keys)
+			f.mu.Unlock()
+			if msg.ID != 0 {
+				st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
+			}
+		case "terminal.send":
+			var p struct {
+				Params struct {
+					Text string `json:"text"`
+				} `json:"params"`
+			}
+			_ = json.Unmarshal(line, &p)
+			f.mu.Lock()
+			f.sends = append(f.sends, p.Params.Text)
+			f.mu.Unlock()
+			if msg.ID != 0 {
+				st.writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
+			}
 		case "terminal.read":
 			f.mu.Lock()
 			text := f.readText
@@ -250,12 +283,21 @@ func (f *fakePhoneCore) serveFramed(st *wsStream) {
 				ID     int64  `json:"id"`
 				Method string `json:"method"`
 				Params struct {
-					Terminal string `json:"terminal"`
-					Cols     int    `json:"cols"`
-					Rows     int    `json:"rows"`
+					Terminal string   `json:"terminal"`
+					Cols     int      `json:"cols"`
+					Rows     int      `json:"rows"`
+					Keys     []string `json:"keys"`
 				} `json:"params"`
 			}
 			if json.Unmarshal(payload, &msg) != nil {
+				continue
+			}
+			if msg.Method == "terminal.keys" {
+				// Named keys, as the chat's choice buttons send them.
+				f.mu.Lock()
+				f.keys = append(f.keys, msg.Params.Keys)
+				f.mu.Unlock()
+				st.writeFrame(0, 0, []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{}}`, msg.ID)))
 				continue
 			}
 			if msg.Method == "terminal.attach" {

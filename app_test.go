@@ -397,3 +397,109 @@ func TestCodexScreenInChat(t *testing.T) {
 		t.Fatalf("the input box placeholder leaked into the chat: %s", texts)
 	}
 }
+
+// A dialog the agent puts up (/model, a permission prompt, the folder
+// trust check) shows in Chat as a card with one button per row, instead
+// of its "❯" row being taken for something the user said. Picking a
+// numbered row sends its number; Cancel sends escape. While it is up the
+// agent is waiting, not working.
+func TestChatShowsAgentDialog(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	f, link := startFakePhoneCore(t)
+	t.Setenv("HERDR_LINK", link)
+	f.setReadText(strings.Join([]string{
+		" Claude Code v2.1.348",
+		" ~/.herdr-scratch",
+		"",
+		"❯ /model",
+		"",
+		"▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+		"  Select model",
+		"  Your pick is the default for new sessions.",
+		"",
+		"    1.  Default (recommended)                  Use the default model",
+		"    2.  Fable                                  Most capable",
+		"  ❯ 3.  GLM-5.3-Flash · routing group ✔       via magpie",
+		"    4.  Kimi K3.2 Flash                        via magpie",
+		"",
+		"  ↓ to navigate · enter to save · esc to cancel",
+	}, "\n"))
+	app := nsgotest.Start(t, Root)
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agent-d1") })
+	app.Press("id:agent-d1")
+	app.WaitUntil(8*time.Second, func() bool { return app.Exists("id:grid") })
+	app.Press("id:pane-chat")
+	app.WaitUntil(8*time.Second, func() bool { return app.Exists("id:choice") })
+	app.Settle()
+	texts := strings.Join(app.Texts(), " ")
+	for _, want := range []string{"Select model", "Default (recommended)", "Fable", "GLM-5.3-Flash · routing group", "Kimi K3.2 Flash"} {
+		if !strings.Contains(texts, want) {
+			t.Fatalf("the dialog's %q is missing from the chat: %s", want, texts)
+		}
+	}
+	if app.Exists("id:working") {
+		t.Fatal("the agent is shown working while it waits on the dialog")
+	}
+	// The highlighted row is not a prompt the user typed.
+	if app.Exists("text:3.  GLM-5.3-Flash · routing group ✔") {
+		t.Fatal("the highlighted row was taken as a message")
+	}
+	// Picking "2. Fable" types its number; Cancel sends escape.
+	app.Press("id:choice-pick-1")
+	app.Settle()
+	app.Press("id:choice-cancel")
+	app.Settle()
+	if typed := string(f.typedBytes()); !strings.Contains(typed, "2") {
+		t.Fatalf("the row's number was not typed: %q", typed)
+	}
+	f.mu.Lock()
+	keys := append([][]string{}, f.keys...)
+	f.mu.Unlock()
+	if len(keys) == 0 || keys[len(keys)-1][0] != "esc" {
+		t.Fatalf("keys sent: %v", keys)
+	}
+}
+
+// An unnumbered dialog is answered by moving the cursor: the trust
+// prompt's second row is one down and enter.
+func TestChatPicksUnnumberedDialog(t *testing.T) {
+	t.Setenv("HERDR_DEMO", "")
+	t.Setenv("HERDR_RELAY", "off")
+	t.Setenv("HERDR_LAN", "off")
+	t.Setenv("HERDR_PERSIST", "off")
+	f, link := startFakePhoneCore(t)
+	t.Setenv("HERDR_LINK", link)
+	f.setReadText(strings.Join([]string{
+		" Quick safety check: Is this a project you created or one you trust?",
+		"",
+		" ❯ No, exit",
+		"   Yes, I trust this folder",
+		"",
+		" enter to confirm · esc to cancel",
+	}, "\n"))
+	app := nsgotest.Start(t, Root)
+	app.WaitUntil(5*time.Second, func() bool { return app.Exists("id:agent-d1") })
+	app.Press("id:agent-d1")
+	app.WaitUntil(8*time.Second, func() bool { return app.Exists("id:grid") })
+	app.Press("id:pane-chat")
+	app.WaitUntil(8*time.Second, func() bool { return app.Exists("id:choice-pick-1") })
+	app.Settle()
+	if app.Exists("id:prompt") {
+		t.Fatal("the trust prompt opened a turn: it is the agent's dialog, not a prompt")
+	}
+	app.Press("id:choice-pick-1")
+	app.Settle()
+	f.mu.Lock()
+	keys := append([][]string{}, f.keys...)
+	f.mu.Unlock()
+	var got []string
+	for _, k := range keys {
+		got = append(got, k...)
+	}
+	if strings.Join(got, " ") != "down enter" {
+		t.Fatalf("keys sent: %v", keys)
+	}
+}

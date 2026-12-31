@@ -446,3 +446,246 @@ func TestParseTranscriptIncrementalMatchesFull(t *testing.T) {
 		t.Fatalf("a redrawn screen was not re-parsed: %+v", fresh.Turns)
 	}
 }
+
+// modelDialog is Claude Code's /model picker as its screen prints it: a
+// titled list with numbered rows, the current one marked, more rows
+// scrolled off, and the key hint under it.
+const modelDialog = ` ▐▛███▛█   Claude Code v2.1.348
+ ▝▜██████▀  DeepSeek V4.1 Flash 1214 · routing group · API Usage Billing
+ ▝▝   ▝▝   ~/.herdr-scratch
+
+❯ /model
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Select model
+  Your pick is the default for new sessions. For other models, use --model.
+
+  ⌕ Search models…
+
+    1.  Default (recommended)                                 Use the default model (currently DeepSeek V4.1 Flash 1214 · routing group)
+    2.  auto/deepseek-v4.1-flash-1214[1m]                     Custom Opus model (1M context)
+    3.  Fable                                                 Fable 5.1 · Most capable for your hardest and longest-running tasks
+  ❯ 8.  DeepSeek V4.1 Flash 1214 · routing group ✔            via magpie
+    9.  Kimi K3.2 Flash · Kimi Code (China)                   via magpie
+    ↓ 37 more
+
+
+  ● High effort (default) ←/→ to adjust
+
+  ↓ to navigate · enter to save · esc to cancel`
+
+func TestParseModelDialog(t *testing.T) {
+	blocks := Parse(modelDialog)
+	var ch *Block
+	for i := range blocks {
+		if blocks[i].Kind == Choice {
+			ch = &blocks[i]
+		}
+	}
+	if ch == nil {
+		t.Fatalf("no Choice block: %+v", blocks)
+	}
+	if !ch.Numbered {
+		t.Error("rows should be numbered")
+	}
+	if ch.More != 37 {
+		t.Errorf("More = %d", ch.More)
+	}
+	if len(ch.Options) != 5 || ch.Selected != 3 {
+		t.Fatalf("got %d options, selected %d: %q", len(ch.Options), ch.Selected, ch.Options)
+	}
+	if !strings.HasPrefix(ch.Options[3], "DeepSeek V4.1 Flash 1214 · routing group") {
+		t.Errorf("selected row %q", ch.Options[3])
+	}
+	if ch.Options[0] != "Default (recommended)" && !strings.HasPrefix(ch.Options[0], "Default (recommended)") {
+		t.Errorf("first row %q", ch.Options[0])
+	}
+	// The rows are not the user's line, and the title stays above them.
+	for _, b := range blocks {
+		if b.Kind == User && !b.Idle && b.Text != "/model" {
+			t.Errorf("a row was taken for the user's line: %q", b.Text)
+		}
+	}
+	// The introduction is the dialog's prompt: its title and the line
+	// under it, not a reply of the agent's.
+	if len(ch.Prompt) == 0 || ch.Prompt[0] != "Select model" {
+		t.Errorf("prompt %q", ch.Prompt)
+	}
+	for _, b := range blocks {
+		if b.Kind == Prose && strings.Contains(b.Text, "Select model") {
+			t.Error("the dialog's title was left in the prose as well")
+		}
+	}
+	// The rows keep their numbers: a number key picks one.
+	if len(ch.Numbers) != 5 || ch.Numbers[3] != 8 {
+		t.Errorf("numbers %v", ch.Numbers)
+	}
+	if ch.Widget != "● High effort (default) ←/→ to adjust" {
+		t.Errorf("widget %q", ch.Widget)
+	}
+}
+
+// trustDialog is the folder-trust prompt Claude Code opens with: two
+// unnumbered rows, the first highlighted, under an introduction.
+const trustDialog = ` Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this
+ folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Files here can run code and change settings without asking. Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel`
+
+func TestParseTrustDialog(t *testing.T) {
+	blocks := Parse(trustDialog)
+	var ch *Block
+	for i := range blocks {
+		if blocks[i].Kind == Choice {
+			ch = &blocks[i]
+		}
+	}
+	if ch == nil {
+		t.Fatalf("no Choice block: %+v", blocks)
+	}
+	if ch.Numbered {
+		t.Error("rows should not be numbered")
+	}
+	if len(ch.Options) != 2 || ch.Selected != 0 {
+		t.Fatalf("got %d options, selected %d: %q", len(ch.Options), ch.Selected, ch.Options)
+	}
+	if ch.Options[0] != "No, exit" || ch.Options[1] != "Yes, I trust this folder" {
+		t.Errorf("rows %q", ch.Options)
+	}
+	// "❯ No, exit" is the highlighted row, not something the user said.
+	for _, b := range blocks {
+		if b.Kind == User && !b.Idle {
+			t.Errorf("a row was taken for the user's line: %q", b.Text)
+		}
+	}
+}
+
+// configDialog is Claude Code's /config screen: a tab row, a search
+// field, and "Name   value" rows with the highlighted one under "❯".
+const configDialog = `  Settings   Status   Config   Usage   Stats
+  ⌕ Search settings…
+  ❯ Auto-compact                                on
+    Auto-compact window                         auto ›
+    Idle compaction                             on
+    Thinking mode                               on
+
+  ↑/↓ to navigate · space to toggle · / to search · esc to close`
+
+func TestParseConfigDialog(t *testing.T) {
+	blocks := Parse(configDialog)
+	var ch *Block
+	for i := range blocks {
+		if blocks[i].Kind == Choice {
+			ch = &blocks[i]
+		}
+	}
+	if ch == nil {
+		t.Fatalf("no Choice block: %+v", blocks)
+	}
+	if len(ch.Options) != 4 || ch.Selected != 0 {
+		t.Fatalf("got %d options, selected %d: %q", len(ch.Options), ch.Selected, ch.Options)
+	}
+	if ch.Options[1] != "Auto-compact window                         auto ›" {
+		t.Errorf("row %q", ch.Options[1])
+	}
+}
+
+// A dialog at the screen's end, with no turn open, is the transcript's
+// Pending: the agent waits on keys, so it is not Running.
+func TestTranscriptPendingDialog(t *testing.T) {
+	tr := ParseTranscript(modelDialog)
+	if len(tr.Turns) != 1 || tr.Turns[0].Prompt != "/model" {
+		t.Fatalf("turns %+v", tr.Turns)
+	}
+	// The command opened a turn of its own whose only content is the
+	// dialog, so the dialog is the turn's.
+	if tr.Pending != nil {
+		t.Fatalf("a dialog in a turn is not the transcript's pending one: %+v", tr.Pending)
+	}
+	tu := tr.Turns[0]
+	if tu.Choice == nil {
+		t.Fatal("no dialog in the turn")
+	}
+	if tr.Running() {
+		t.Error("the agent is not working while a dialog is up")
+	}
+	if !tr.Waiting() {
+		t.Error("the agent is waiting on the dialog")
+	}
+	if len(tu.Choice.Options) != 5 || tu.Choice.Selected != 3 {
+		t.Errorf("choice %+v", tu.Choice)
+	}
+	// Answering it: the agent prints its input box under the dialog.
+	answered := modelDialog + "\n\n────────────────────────────────────────────────────────\n\n❯ \n"
+	tr = ParseTranscript(answered)
+	if tr.Turns[0].Choice != nil {
+		t.Errorf("the answered dialog is still the turn's: %+v", tr.Turns[0].Choice)
+	}
+	if tr.Running() || tr.Waiting() {
+		t.Error("the agent is idle after the dialog")
+	}
+}
+
+// The folder-trust prompt before any prompt: pending with no turn.
+func TestTranscriptTrustDialogNoTurn(t *testing.T) {
+	tr := ParseTranscript(trustDialog)
+	if len(tr.Turns) != 0 {
+		t.Fatalf("the rows were taken as turns: %+v", tr.Turns)
+	}
+	if tr.Pending == nil || len(tr.Pending.Options) != 2 {
+		t.Fatalf("pending %+v", tr.Pending)
+	}
+	if tr.Waiting() != true || tr.Running() {
+		t.Error("waiting, not running")
+	}
+}
+
+// A permission prompt in the middle of a turn is the turn's Choice,
+// cleared once the work goes on after it.
+func TestTranscriptTurnDialog(t *testing.T) {
+	screen := strings.Join([]string{
+		"❯ run the tests",
+		"",
+		"⏺ Bash(go test ./...)",
+		"",
+		" Do you want to proceed?",
+		" ❯ 1. Yes",
+		"   2. Yes, and don't ask again for go test commands",
+		"   3. No, and tell Claude what to do differently (esc)",
+		"",
+		" enter to confirm · esc to cancel",
+	}, "\n")
+	tr := ParseTranscript(screen)
+	if len(tr.Turns) != 1 {
+		t.Fatalf("turns %+v", tr.Turns)
+	}
+	tu := tr.Turns[0]
+	if tu.Choice == nil || len(tu.Choice.Options) != 3 || tu.Choice.Selected != 0 {
+		t.Fatalf("choice %+v", tu.Choice)
+	}
+	if tr.Pending != nil {
+		t.Errorf("a dialog in a turn is not the transcript's pending one: %+v", tr.Pending)
+	}
+	if tr.Running() {
+		t.Error("the agent waits on the dialog, not on work")
+	}
+	if !tr.Waiting() {
+		t.Error("waiting")
+	}
+	// The tool runs after the answer: the dialog is over.
+	answered := screen + "\n\n  ⎿  ok   0.5s\n\n✳ Worked for 3s · done 3:37 PM\n"
+	tr = ParseTranscript(answered)
+	if tr.Turns[0].Choice != nil {
+		t.Errorf("the answered dialog is still the turn's: %+v", tr.Turns[0].Choice)
+	}
+	if tr.Turns[0].Done != true {
+		t.Error("the turn is done")
+	}
+}

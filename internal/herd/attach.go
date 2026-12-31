@@ -75,6 +75,22 @@ func (s *Store) syncPanes() {
 				want[p.Address] = true
 			}
 		}
+		// A pane in chat mode keeps its agent attached too, so a dialog
+		// the agent puts up (/model, a permission prompt) can be answered
+		// from the transcript with keys. It has no box of its own, so its
+		// attach follows the core's size like a phone's does and never
+		// resizes the program; when a terminal pane shows the same agent
+		// they share that attach.
+		for _, p := range AllPanes(tab) {
+			if p.Address != "" && p.Chat && !want[p.Address] {
+				want[p.Address] = true
+				if s.atts[p.Address] == nil {
+					// No box of its own yet: startAttach reads the empty
+					// size as the core's current one.
+					s.sizes[p.Address] = [2]int{}
+				}
+			}
+		}
 	}
 
 	s.Selected.Set(focusedAddr)
@@ -443,7 +459,17 @@ func (s *Store) startAttach(address string) {
 			// No box yet: GridSize will start the attach once it has one.
 			return
 		}
-		cols, rows = sz[0], sz[1]
+		if sz == [2]int{} {
+			// A chat pane's attach: no box, so the core's current size,
+			// as a follower's; it never asks the program to resize.
+			cols, rows = s.terminalColsRows(address)
+			if cols <= 0 || rows <= 0 {
+				cols, rows = 100, 30
+			}
+			follower = true
+		} else {
+			cols, rows = sz[0], sz[1]
+		}
 	}
 	att := &attachState{address: address, conn: newAttachConn()}
 	att.conn.follower = follower

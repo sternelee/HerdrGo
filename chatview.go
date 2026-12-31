@@ -8,10 +8,12 @@ package main
 import (
 	"fmt"
 	"hash/fnv"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/base/textview"
 	"github.com/nsgo-dev/nsgo/base/textview/highlight"
 	"github.com/nsgo-dev/nsgo/core"
@@ -289,7 +291,10 @@ func chatConversation(cx *core.Scope, store *herd.Store, address string) core.No
 				core.Show{
 					When: func() bool {
 						store.Age.Get()
-						return store.ScreenLoaded(address) && len(store.TranscriptOf(address).Turns) == 0
+						tr := store.TranscriptOf(address)
+						// A dialog at the screen's end is a message of
+						// the agent's: the conversation is not empty.
+						return store.ScreenLoaded(address) && len(tr.Turns) == 0 && tr.Pending == nil
 					},
 					Then: func(cx *core.Scope) core.Node {
 						return core.Text{Content: "No messages yet.", Style: core.Style{FontSize: 13, Color: ui.ColorsOf(cx).Muted(), Padding: core.Symmetric(24, 0)}}
@@ -307,6 +312,18 @@ func chatConversation(cx *core.Scope, store *herd.Store, address string) core.No
 							return transcriptColumn(cx, state, store, address, data)
 						})
 					}),
+				// A dialog at the screen's end with no turn of its own
+				// (the folder-trust prompt before the first prompt): it
+				// follows the turns, where the agent's next reply would
+				// go. It reads the age so a new screen lays it out again.
+				core.Dynamic(func(cx *core.Scope) core.Node {
+					store.Age.Get()
+					p := store.TranscriptOf(address).Pending
+					if p == nil {
+						return core.View{}
+					}
+					return choiceCard(cx, store, address, p, "choice")
+				}),
 			},
 		},
 	}}
@@ -352,6 +369,138 @@ func transcriptColumn(cx *core.Scope, state *chat.ConversationState, store *herd
 				})
 			}),
 	}}
+}
+
+// choiceCard is a dialog the agent waits on, drawn where its reply would
+// go: the lines that introduce it, one button per row (the highlighted
+// one marked with a dot and an accent ring), the rows it scrolls past,
+// the "←/→ to adjust" control, and the agent's own key hint with
+// Cancel. Picking a row answers the agent with the keys its terminal
+// would take (pickChoice).
+func choiceCard(cx *core.Scope, store *herd.Store, address string, st *herd.Step, testID string) core.Node {
+	c := ui.ColorsOf(cx)
+	var children []core.Node
+	for i, p := range st.Prompt {
+		// The first line is the dialog's title; the rest is its text.
+		st := core.Style{FontSize: 13, Color: c.Text()}
+		if i == 0 {
+			st.FontWeight = core.FontWeightSemibold
+			st.FontSize = 14
+		}
+		children = append(children, core.Text{Content: p, Selectable: core.SelectableOn, Style: st})
+	}
+	if len(st.Prompt) > 0 {
+		children = append(children, core.View{Style: core.Style{Height: core.Pt(4)}})
+	}
+	if len(st.Options) == 0 {
+		// The rows scrolled off the screen: say so, and offer the keys.
+		children = append(children, core.Text{Content: "The agent is waiting for a choice. Answer it in the terminal.",
+			Style: core.Style{FontSize: 12.5, Color: c.Muted()}})
+	}
+	for i, opt := range st.Options {
+		label, detail := choiceRowParts(opt)
+		current := st.Selected == i
+		var row []core.Node
+		if st.Numbered() && i < len(st.Numbers) && st.Numbers[i] > 0 {
+			row = append(row, core.Text{Content: strconv.Itoa(st.Numbers[i]),
+				Style: core.Style{FontSize: 12, FontFamily: ui.Mono, Color: c.Muted(), MinWidth: core.Pt(20)}})
+		} else {
+			// The highlighted row's dot, where a number would be: the
+			// accent on the highlighted row, faint elsewhere.
+			dot := c.Faint()
+			if current {
+				dot = c.Accent()
+			}
+			row = append(row, core.View{Style: core.Style{Width: core.Pt(20), AlignItems: core.AlignStart}, Children: []core.Node{
+				core.View{Style: core.Style{Padding: core.Edges{Top: 5}}, Children: []core.Node{
+					core.View{Style: core.Style{Width: core.Pt(7), Height: core.Pt(7), CornerRadius: 4, Background: dot}},
+				}},
+			}})
+		}
+		row = append(row, core.Text{Content: label, Selectable: core.SelectableOn,
+			Style: core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, Color: c.Text(), FlexGrow: 1, MinWidth: core.Pt(0)}})
+		if detail != "" {
+			row = append(row, core.Text{Content: detail, Selectable: core.SelectableOn, MaxLines: 1,
+				Style: core.Style{FontSize: 12, Color: c.Muted(), MaxWidth: core.Pct(42), FlexShrink: core.Shrink(1)}})
+		}
+		i := i
+		ring := c.Border()
+		if current {
+			ring = c.Accent()
+		}
+		children = append(children, base.Button{
+			TestID: fmt.Sprintf("choice-pick-%d", i),
+			Label:  label,
+			Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 10,
+				Padding: core.Symmetric(7, 12), CornerRadius: 8, BorderWidth: 1, BorderColor: ring,
+				Background: c.Raised(), Cursor: core.CursorPointer},
+			OnPress:  func(core.PressEvent) { pickChoice(store, address, st, i) },
+			Children: row,
+		})
+	}
+	if st.More > 0 {
+		children = append(children, core.Text{Content: fmt.Sprintf("%d more · scroll the list in the terminal", st.More),
+			Style: core.Style{FontSize: 12, Color: c.Muted()}})
+	}
+	if st.Widget != "" {
+		children = append(children, core.Text{Content: st.Widget, Style: core.Style{FontSize: 12, Color: c.Muted()}})
+	}
+	children = append(children, hStack(core.Style{Gap: 8, AlignItems: core.AlignCenter}, []core.Node{
+		core.Text{Content: st.Text, Style: core.Style{FontSize: 11.5, Color: c.Muted(), FlexGrow: 1, MinWidth: core.Pt(0)}, MaxLines: 2},
+		ui.Button{Text: "Cancel", Variant: ui.ButtonGhost, Size: ui.SizeSmall, TestID: "choice-cancel",
+			OnPress: func() { store.GridInput(address, "escape") }},
+	}))
+	return chat.Message{Children: []core.Node{core.View{TestID: testID, Style: core.Style{Direction: core.Column, Gap: 6}, Children: children}}}
+}
+
+// choiceRowParts splits a dialog row into its label and the detail the
+// agent pushed to the right of it ("Default (recommended)      Use the
+// default model…" or "Theme       Auto ›"): the gap is four or more
+// spaces; a trailing "›" or "✔" is the agent's marker, not the label.
+func choiceRowParts(row string) (label, detail string) {
+	row = strings.TrimRight(row, " ")
+	// The agent's check mark is its highlighted-row marker; the card
+	// rings that row instead.
+	row = strings.TrimSuffix(row, "✔")
+	row = strings.TrimRight(row, " ")
+	if i := strings.Index(row, "›"); i >= 0 && strings.TrimSpace(row[i+1:]) == "" {
+		row = strings.TrimSpace(strings.TrimSuffix(row, "›"))
+	}
+	parts := choiceGapRe.Split(row, 2)
+	label = strings.TrimSpace(parts[0])
+	if len(parts) == 2 {
+		detail = strings.TrimSpace(parts[1])
+	}
+	if detail == "✔" {
+		detail = ""
+	}
+	return label, detail
+}
+
+var choiceGapRe = regexp.MustCompile(`\s{3,}`)
+
+// pickChoice answers a dialog: move the agent's cursor from its
+// highlighted row to row i (down or up, whichever is shorter) and press
+// enter. A numbered list takes the row's number where it is a single
+// digit, which Claude Code and codex accept; the cursor is moved for
+// the rest.
+func pickChoice(store *herd.Store, address string, st *herd.Step, i int) {
+	if i < 0 || i >= len(st.Options) {
+		return
+	}
+	if st.Numbered() && i < len(st.Numbers) && st.Numbers[i] > 0 && st.Numbers[i] <= 9 {
+		store.GridInput(address, strconv.Itoa(st.Numbers[i]))
+		return
+	}
+	d := i - st.Selected
+	key := "down"
+	if d < 0 {
+		key, d = "up", -d
+	}
+	for ; d > 0; d-- {
+		store.GridInput(address, key)
+	}
+	store.GridInput(address, "enter")
 }
 
 // transcriptTurn is one prompt and its response, at the app's spacing:
@@ -412,6 +561,11 @@ func transcriptTurn(cx *core.Scope, state *chat.ConversationState, store *herd.S
 						return chat.ActivityRow{Activity: row.Activity, Conversation: state}
 					})}}
 		}})
+	}
+	if tu.Choice != nil {
+		// A dialog the agent stopped on: its rows are buttons, and the
+		// turn is open until one is picked.
+		children = append(children, choiceCard(cx, store, address, tu.Choice, "choice"))
 	}
 	if running {
 		children = append(children, workingRow(cx))

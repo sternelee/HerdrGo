@@ -19,6 +19,11 @@ const (
 	Tool
 	ToolOut
 	Code
+	// Choice is a dialog a TUI agent puts up and waits on: a numbered
+	// or bulleted list with one row highlighted ("❯"), closed by a key
+	// hint ("enter to confirm · esc to cancel"). Its rows are Options,
+	// the highlighted one Selected, and the lines above them Prompt.
+	Choice
 )
 
 // Block is one piece of the transcript.
@@ -54,6 +59,23 @@ type Block struct {
 	// incremental parse uses a User block's offset to resume from the
 	// prompt of the turn still open.
 	Offset int
+	// Prompt, Options, Selected, Numbered and More describe a Choice:
+	// the lines introducing it, its rows as the agent printed them (the
+	// numbers off a numbered list), the highlighted row's index, whether
+	// the rows carried "1." numbers in order (a number key picks one),
+	// and the count the list scrolls past ("↓ 37 more"), 0 when it shows
+	// them all.
+	Prompt   []string
+	Options  []string
+	Selected int
+	Numbered bool
+	More     int
+	// Widget is a sub-control under the list that the arrow keys change
+	// ("● High effort (default) ←/→ to adjust"), "" when there is none.
+	Widget string
+	// Numbers is the number each numbered row carried, 0 for an
+	// unnumbered one; a number key picks that row when it is 1–9.
+	Numbers []int
 }
 
 // Parse turns a terminal's screen text into blocks.
@@ -75,9 +97,12 @@ func Parse(screen string) []Block {
 	hookReport := false
 	inNotice := false
 
+	// proseFrom is the screen offset of the prose being gathered, which
+	// a dialog found at its end uses to cut the blocks it replaces.
+	proseFrom := 0
 	flushProse := func() {
 		if len(prose) > 0 {
-			blocks = append(blocks, Block{Kind: Prose, Text: strings.Join(prose, "\n")})
+			blocks = append(blocks, Block{Kind: Prose, Text: strings.Join(prose, "\n"), Offset: proseFrom})
 			prose = nil
 		}
 	}
@@ -114,6 +139,20 @@ func Parse(screen string) []Block {
 			fence = append(fence, line)
 		case isRule(lead):
 			flushProse()
+		case isChoiceHint(lead):
+			// The key hint under a dialog: the rows above it (and the
+			// lines introducing them) are a Choice the agent waits on,
+			// replacing the prose they were parsed as so far. The hint
+			// is checked before the user marker: a "❯" row is a row.
+			flushProse()
+			b, span := choiceFrom(lines, li)
+			first := offsets[li-span]
+			for len(blocks) > 0 && blocks[len(blocks)-1].Offset >= first &&
+				(blocks[len(blocks)-1].Kind == Prose || blocks[len(blocks)-1].Kind == User && !blocks[len(blocks)-1].Idle) {
+				blocks = blocks[:len(blocks)-1]
+			}
+			b.Offset = first
+			blocks = append(blocks, b)
 		case strings.HasPrefix(lead, "Package Updates Available"):
 			flushProse()
 			inNotice = true
@@ -154,6 +193,9 @@ func Parse(screen string) []Block {
 				// The agent's reply carries the same bullet as its tools;
 				// its first line starts the reply's prose, which the
 				// wrapped lines continue.
+				if len(prose) == 0 {
+					proseFrom = lineOffset
+				}
 				prose = append(prose, text)
 			}
 		case strings.HasPrefix(lead, "∴"):
@@ -219,6 +261,9 @@ func Parse(screen string) []Block {
 				// The hook report's detail line under its tree.
 				continue
 			}
+			if len(prose) == 0 {
+				proseFrom = lineOffset
+			}
 			prose = append(prose, strings.TrimLeft(trimmed, " "))
 		}
 	}
@@ -227,6 +272,231 @@ func Parse(screen string) []Block {
 	}
 	flushProse()
 	return blocks
+}
+
+// choiceHintPartRe matches one key hint of the "·"-joined line a TUI
+// agent prints under a dialog it waits on: "enter to confirm · esc to
+// cancel", "↓ to navigate · enter to save · esc to cancel", "↑/↓ to
+// navigate · space to toggle · / to search · esc to close".
+var choiceHintPartRe = regexp.MustCompile(`^(?:[↑↓←→](?:/?[↑↓←→])*\s*(?:to )?(?:navigate|adjust|switch tabs?|move|cycle)(?: tabs?)?|enter to (?:confirm|save|select|submit|apply|continue|accept|open)|(?:esc|escape) to (?:cancel|close|go back|reject|interrupt|exit)|(?:space|tab|/[a-z]?|[a-z]) to (?:toggle|search|adjust|switch tabs?|edit|select|filter|clear|expand|collapse)|[a-z]+ to [a-z ]+)$`)
+
+// choiceWidgetRe matches a sub-control a dialog prints under its list
+// and above its key hint: Claude Code's "● High effort (default) ←/→ to
+// adjust", which ←/→ change while ↑/↓ move in the list.
+var choiceWidgetRe = regexp.MustCompile(`^[●•○]\s+.*←/→`)
+
+// isChoiceHint reports whether a line is the key hint under a dialog: a
+// short line of two or more "·"-joined key hints, one of which is the
+// escape or the enter.
+func isChoiceHint(lead string) bool {
+	if len(lead) > 100 || !strings.Contains(lead, "·") {
+		return false
+	}
+	parts := strings.Split(lead, "·")
+	if len(parts) < 2 {
+		return false
+	}
+	hasEscOrEnter := false
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if !choiceHintPartRe.MatchString(p) {
+			return false
+		}
+		if strings.HasPrefix(p, "esc ") || strings.HasPrefix(p, "escape ") || strings.HasPrefix(p, "enter ") {
+			hasEscOrEnter = true
+		}
+	}
+	return hasEscOrEnter
+}
+
+// choiceRowRe matches the highlighted row of a dialog's list: "❯ Label",
+// "❯ 8. Label ✔". Captures the row without the marker.
+var choiceRowRe = regexp.MustCompile(`^❯\s+(.+)$`)
+
+// choiceMoreRe matches the scroll count under a list: "↓ 37 more".
+var choiceMoreRe = regexp.MustCompile(`^↓\s*(\d+) more`)
+
+// numberedRowRe matches a numbered row: "8. Label".
+var numberedRowRe = regexp.MustCompile(`^(\d+)\.\s+(\S.*)$`)
+
+// padRe matches a label and a value pushed right by four or more spaces.
+var padRe = regexp.MustCompile(`\S\s{4,}\S`)
+
+// isChoiceRow reports whether a line is the highlighted row of a dialog.
+func isChoiceRow(line string) (text string, ok bool) {
+	m := choiceRowRe.FindStringSubmatch(strings.TrimLeft(line, " "))
+	if m == nil {
+		return "", false
+	}
+	return strings.TrimSpace(m[1]), true
+}
+
+// choiceFrom reads a dialog out of the screen's lines, ending at the key
+// hint at index hi. The rows are the highlighted "❯" row, the rows under
+// it (past blank lines and a "↓ 37 more" scroll count), and the rows
+// above it that look like rows; the lines above them, back to a rule, a
+// blank run or the user's marker, are the introduction. A hint with no
+// highlighted row above it is a dialog whose rows scrolled off (or a
+// single input): its Prompt is the lines above and it has no Options.
+//
+// It returns the block and the number of screen lines it spans above
+// the hint, which the caller uses to cut the blocks those lines were
+// parsed into.
+func choiceFrom(lines []string, hi int) (Block, int) {
+	b := Block{Kind: Choice, Selected: -1, Text: strings.TrimLeft(lines[hi], " ")}
+	k := hi
+	// Up from the hint, past blank lines, a "←/→ to adjust" sub-control
+	// and the "↓ 37 more" scroll count, to the last row.
+	for k > 0 {
+		t := strings.TrimLeft(lines[k-1], " ")
+		switch {
+		case strings.TrimSpace(t) == "":
+			k--
+		case choiceWidgetRe.MatchString(t):
+			b.Widget = t
+			k--
+		case choiceMoreRe.MatchString(t):
+			m := choiceMoreRe.FindStringSubmatch(t)
+			b.More = atoi(m[1])
+			k--
+		default:
+			goto rows
+		}
+	}
+rows:
+	// The rows under the highlighted one, up to it.
+	var below []string
+	for k > 0 {
+		t := strings.TrimLeft(lines[k-1], " ")
+		if t == "" {
+			break
+		}
+		if text, ok := isChoiceRow(lines[k-1]); ok {
+			b.Options = append([]string{text}, b.Options...)
+			b.Selected = 0
+			k--
+			break
+		}
+		below = append([]string{t}, below...)
+		k--
+	}
+	if b.Selected < 0 {
+		b.Prompt = nonBlank(lines[:hi])
+		b.Options = below
+		b.Selected = 0
+		return b, hi
+	}
+	b.Options = append(b.Options, below...)
+	// Rows above the highlighted one, back to a blank line.
+	var above []string
+	for k > 0 {
+		t := strings.TrimLeft(lines[k-1], " ")
+		if t == "" || !rowLooksLikeRow(t) {
+			break
+		}
+		above = append([]string{t}, above...)
+		k--
+	}
+	b.Options = append(above, b.Options...)
+	b.Selected = len(above)
+	if b.Numbered = choiceRowsNumbered(b.Options); b.Numbered {
+		b.Numbers = choiceNumbers(b.Options)
+		b.Options = choiceStripNumbers(b.Options)
+	}
+	// The introduction: the lines above the rows, back to a rule, a run
+	// of two blank lines, the user's marker or a summary line.
+	end := k
+	for k > 0 {
+		t := strings.TrimSpace(lines[k-1])
+		if t == "" {
+			if k > 1 && strings.TrimSpace(lines[k-2]) == "" {
+				break
+			}
+			k--
+			continue
+		}
+		if isRule(t) || isUserMarker(t) || isSummaryLine(t) || isModeLine(t) {
+			break
+		}
+		k--
+	}
+	b.Prompt = nonBlank(lines[k:end])
+	return b, hi - k
+}
+
+// rowLooksLikeRow reports whether a line above a dialog's highlighted row
+// is one of its rows: a numbered one, or a settings row "Name   value"
+// with its value pushed right, or one ending in "›" or "✔".
+func rowLooksLikeRow(t string) bool {
+	if numberedRowRe.MatchString(t) {
+		return true
+	}
+	if strings.HasSuffix(t, "›") || strings.HasSuffix(t, "✔") {
+		return true
+	}
+	return padRe.MatchString(t)
+}
+
+// choiceStripNumbers takes "N. " off each numbered row.
+func choiceStripNumbers(rows []string) []string {
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		m := numberedRowRe.FindStringSubmatch(strings.TrimLeft(r, " "))
+		if m != nil {
+			out[i] = m[2]
+		} else {
+			out[i] = r
+		}
+	}
+	return out
+}
+
+// choiceRowsNumbered reports whether every row carries a "N." number (a
+// number key then picks one). The numbers need not run 1..N: a list
+// that scrolls shows a window of a longer one, "1. 2. 3. ❯ 8. 9.".
+func choiceRowsNumbered(rows []string) bool {
+	if len(rows) == 0 {
+		return false
+	}
+	for _, r := range rows {
+		if !numberedRowRe.MatchString(strings.TrimLeft(r, " ")) {
+			return false
+		}
+	}
+	return true
+}
+
+// choiceNumbers gives the number each numbered row carried, in order.
+func choiceNumbers(rows []string) []int {
+	out := make([]int, len(rows))
+	for i, r := range rows {
+		m := numberedRowRe.FindStringSubmatch(strings.TrimLeft(r, " "))
+		if m != nil {
+			out[i] = atoi(m[1])
+		}
+	}
+	return out
+}
+
+// nonBlank is the lines trimmed and without the blank ones.
+func nonBlank(lines []string) []string {
+	var out []string
+	for _, l := range lines {
+		if t := strings.TrimLeft(l, " "); strings.TrimSpace(t) != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// choiceStep is a Choice block as a Step.
+func choiceStep(b *Block) *Step {
+	s := &Step{Kind: Choice, Text: b.Text, Prompt: b.Prompt, Options: b.Options, Selected: b.Selected,
+		Numbers: b.Numbers, More: b.More, Widget: b.Widget}
+	if s.Selected < 0 || s.Selected >= len(s.Options) {
+		s.Selected = 0
+	}
+	return s
 }
 
 // isUserMarker reports whether a line starts with a prompt marker: Claude
@@ -330,7 +600,9 @@ func isRule(line string) bool {
 		return false
 	}
 	for _, r := range t {
-		if r != '─' && r != '━' && r != '-' && r != '═' {
+		switch r {
+		case '─', '━', '-', '═', '▔', '▁', '▄', '▀', '▂', '▃', '▅', '▆', '▇', '█', '░', '▒', '▓', '╌', '┄', '┈':
+		default:
 			return false
 		}
 	}
@@ -451,6 +723,12 @@ type Transcript struct {
 	// a whole screen always has these set for its last turn.
 	OpenTurn   int
 	OpenOffset int
+	// Pending is a dialog the agent waits on at the screen's end with no
+	// turn open under it (Claude Code's /model picker, its folder-trust
+	// prompt): nil when the screen ends in the input box. The chat draws
+	// it where the reply would go, with its rows as buttons, and the
+	// agent is not Running while it is up.
+	Pending *Step
 }
 
 // Turn is one prompt and its response.
@@ -474,17 +752,41 @@ type Turn struct {
 	// Interrupted marks a turn the user cut short (codex's "Conversation
 	// interrupted"), as against one where a tool or hook failed.
 	Interrupted bool
+	// Choice is a dialog the agent put up in the turn and still waits
+	// on (a permission prompt, a picker): the turn is open until it is
+	// answered. The chat draws its rows as buttons.
+	Choice *Step
 }
 
 // Step is intermediate work: prose between tools, or a tool call with its
 // output.
 type Step struct {
-	Kind   Kind // Prose, Tool or Code
+	Kind   Kind // Prose, Tool, Code or Choice
 	Text   string
 	Lang   string
 	Output []string
 	Failed bool
 	Copy   bool
+	// Prompt, Options, Selected, Numbers, More and Widget are a Choice
+	// step's dialog: the lines introducing it, its rows, the highlighted
+	// row, the number each row carried (0 for none), the rows it scrolls
+	// past and the "←/→ to adjust" control under it.
+	Prompt   []string
+	Options  []string
+	Selected int
+	Numbers  []int
+	More     int
+	Widget   string
+}
+
+// Numbered reports whether a choice's rows can be picked by number.
+func (s *Step) Numbered() bool {
+	for _, n := range s.Numbers {
+		if n == 0 {
+			return false
+		}
+	}
+	return len(s.Numbers) > 0
 }
 
 // Running reports whether the last turn is still in progress: the agent
@@ -493,10 +795,27 @@ type Step struct {
 // draws the input box at the end of the screen, so a turn that ends
 // without one is still being worked on.
 func (t Transcript) Running() bool {
+	if t.Waiting() {
+		// A dialog is up: the agent waits on keys, not on work.
+		return false
+	}
 	if len(t.Turns) == 0 {
 		return false
 	}
 	return !t.Turns[len(t.Turns)-1].Done
+}
+
+// Waiting reports whether the agent is on a dialog the user must answer
+// with keys: a pending one at the screen's end, or one in the open turn.
+func (t Transcript) Waiting() bool {
+	if t.Pending != nil {
+		return true
+	}
+	if len(t.Turns) == 0 {
+		return false
+	}
+	last := t.Turns[len(t.Turns)-1]
+	return !last.Done && last.Choice != nil
 }
 
 // ParseTranscript groups the screen's blocks into turns. A User block
@@ -572,7 +891,7 @@ func parseTranscript(screen string) Transcript {
 			}
 			continue
 		}
-		if turn == nil && b.Kind != User {
+		if turn == nil && b.Kind != User && b.Kind != Choice {
 			// Outside a turn the lines are the terminal's own: the agent's
 			// banner before the first prompt, hook reports and a usage
 			// footer after a closed one. They stay out of the transcript.
@@ -585,10 +904,29 @@ func parseTranscript(screen string) Transcript {
 				turn = nil
 				closed = true
 			}
+			// It is also below a dialog that was answered: that dialog
+			// is over, the last turn's or the screen's.
+			tr.Pending = nil
+			if n := len(tr.Turns); n > 0 {
+				tr.Turns[n-1].Choice = nil
+			}
 			continue
 		}
 		if b.Kind == User {
 			startTurn(b.Text, b.Offset)
+			continue
+		}
+		if b.Kind == Choice {
+			// A dialog: the turn's while one is open (a permission
+			// prompt in the middle of the work), or the screen's when
+			// none is (a picker opened from the input box). It ends a
+			// reply in progress, since the agent stopped to ask.
+			st := choiceStep(&b)
+			if turn != nil {
+				turn.Choice = st
+			} else {
+				tr.Pending = st
+			}
 			continue
 		}
 		switch {
@@ -601,6 +939,9 @@ func parseTranscript(screen string) Transcript {
 		case b.Meta && b.Elapsed > 0:
 			turn.Done = true
 			turn.Elapsed = b.Elapsed
+			// The summary line comes after the turn's work, a dialog it
+			// asked on the way included: that one is answered.
+			turn.Choice = nil
 			turn = nil
 			closed = true
 		case b.Meta:
@@ -617,6 +958,8 @@ func parseTranscript(screen string) Transcript {
 		case b.Kind == Code:
 			turn.Steps = append(turn.Steps, Step{Kind: Code, Text: b.Text, Lang: b.Lang, Copy: true})
 		case b.Kind == Tool:
+			// Work after a dialog: it was answered.
+			turn.Choice = nil
 			turn.Steps = append(turn.Steps, Step{Kind: Tool, Text: b.Text})
 		case b.Kind == ToolOut:
 			if n := len(turn.Steps); n > 0 && turn.Steps[n-1].Kind == Tool {
